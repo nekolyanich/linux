@@ -201,11 +201,15 @@ struct apple_dcp {
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
 	ktime_t swap_start;
+	/* arch counter at the last accepted swap, 0 after a mode set */
+	u64 swap_submit_timestamp;
 
 	/* Current display mode */
 	bool during_modeset;
 	bool valid_mode;
 	bool use_timestamps;
+	/* adaptive sync is on at the current mode */
+	bool vrr_enabled;
 	struct dcp_set_digital_out_mode_req mode;
 
 	/* completion for active turning true */

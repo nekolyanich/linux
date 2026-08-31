@@ -322,7 +322,11 @@ static int apple_probe_switch_connector(struct drm_device *drm,
 
 	dcp_link_switch_connector(dcp, connector);
 
-	return drm_connector_attach_encoder(&connector->base, &enc->base);
+	ret = drm_connector_attach_encoder(&connector->base, &enc->base);
+	if (ret)
+		return ret;
+
+	return drm_connector_attach_vrr_capable_property(&connector->base);
 }
 
 static int apple_probe_per_dcp(struct device *dev,
@@ -419,6 +423,10 @@ static int apple_probe_per_dcp(struct device *dev,
 	dcp_link(dcp, crtc, connector);
 
 	ret = drm_connector_attach_encoder(&connector->base, &enc->base);
+	if (ret)
+		return ret;
+
+	ret = drm_connector_attach_vrr_capable_property(&connector->base);
 	if (ret)
 		return ret;
 

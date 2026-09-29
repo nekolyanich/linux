@@ -49,6 +49,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	spin_lock_init(&rep->lock);
 	INIT_LIST_HEAD(&rep->entries);
 	rep->dev = dev;
+	spin_lock_init(&rep->lock);
 	rep->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(rep->base))
 		return PTR_ERR(rep->base);

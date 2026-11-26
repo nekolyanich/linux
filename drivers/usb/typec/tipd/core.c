@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_altmode.h>
+#include <linux/suspend.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
@@ -992,6 +993,65 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 			 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
 
 	return 0;
+}
+
+/*
+ * Around a suspend to RAM, the way macOS 13 does it on the t6020 (a trace of a sleep with a DP partner on a port,
+ * Tanabota notes/sleep/usbc-partner-trace-read.md): before the USB and PHY stops, each port controller gets system
+ * power state 3 (SSPS); at the wake its events are read and cleared, its status read again, and it gets SSPS 0
+ * (an empty port goes back to state 2 through the update work). Linux then handles the port as a replug: after a
+ * power cut the PHY, the host and the DP link were set up again by nobody, which left a DP monitor dark and a USB
+ * device unenumerated until a real replug. tipd's s2r_ssps (default on) turns this off.
+ */
+static bool s2r_ssps = true;
+module_param(s2r_ssps, bool, 0444);
+MODULE_PARM_DESC(s2r_ssps, "Around a suspend to RAM: SSPS 3 before, SSPS 0 and a port resync after (cd321x)");
+
+static void cd321x_s2r_enter(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	int ret;
+
+	cancel_delayed_work_sync(&cd321x->update_work);
+	guard(mutex)(&tps->lock);
+	ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+	/* the update work after the wake puts an empty port back into its own state */
+	cd321x->port_power = CD321X_PORT_UNKNOWN;
+	if (ret)
+		dev_warn(tps->dev, "s2r: SSPS 3 failed: %d\n", ret);
+	else
+		dev_info(tps->dev, "s2r: system power state 3\n");
+}
+
+static void cd321x_s2r_leave(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u64 event = 0;
+	u32 status;
+	int ret;
+
+	guard(mutex)(&tps->lock);
+	if (!tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event) && event)
+		tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	if (!tps6598x_read_status(tps, &status))
+		return;
+	tps->data->read_power_status(tps);
+	tps->data->read_data_status(tps);
+	ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	if (ret)
+		dev_warn(tps->dev, "s2r: SSPS 0 failed: %d\n", ret);
+	if ((status & TPS_STATUS_PLUG_PRESENT) &&
+	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD &&
+	    tps6598x_read_partner_identity(tps))
+		tps->partner_identity = (struct usb_pd_identity) {0};
+	dev_info(tps->dev, "s2r: back to S0 (%d), status %#x, data status %#x, events %#llx: the port as a replug\n",
+		 ret, status, tps->data_status, event);
+	tps->status = status;
+	cd321x_queue_status(cd321x);
+	/* a replug: the update work drops the role, the mode and the DP hotplug, then sets them up again */
+	if (status & TPS_STATUS_PLUG_PRESENT)
+		cd321x->update_status.status_changed |= TPS_STATUS_PLUG_PRESENT;
+	mod_delayed_work(system_wq, &cd321x->update_work, 0);
 }
 
 static irqreturn_t cd321x_interrupt(int irq, void *data)
@@ -2060,6 +2120,12 @@ EXPORT_SYMBOL_GPL(tipd_remove);
 
 int tipd_suspend(struct tps6598x *tps)
 {
+	tps->s2r_entered = false;
+	if (s2r_ssps && tps->data->s2r_enter && pm_suspend_target_state == PM_SUSPEND_MEM) {
+		tps->data->s2r_enter(tps);
+		tps->s2r_entered = true;
+	}
+
 	if (tps->wakeup) {
 		disable_irq(tps->irq);
 		enable_irq_wake(tps->irq);
@@ -2096,6 +2162,11 @@ int tipd_resume(struct tps6598x *tps)
 		msleep(TPS_SETUP_MS);
 	}
 
+	if (tps->s2r_entered) {
+		tps->s2r_entered = false;
+		tps->data->s2r_leave(tps);
+	}
+
 	if (!tps->irq)
 		queue_delayed_work(system_power_efficient_wq, &tps->wq_poll,
 				   msecs_to_jiffies(POLL_INTERVAL));
@@ -2121,6 +2192,8 @@ static const struct tipd_data tipd_cd321x_data = {
 	.read_power_status = tps6598x_read_power_status,
 	.reset = cd321x_reset,
 	.switch_power_state = cd321x_switch_power_state,
+	.s2r_enter = cd321x_s2r_enter,
+	.s2r_leave = cd321x_s2r_leave,
 	.port_sleep = true,
 	.probe_unplugged = cd321x_probe_unplugged,
 	.connect = cd321x_connect,
@@ -2199,6 +2272,8 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.read_power_status = tps6598x_read_power_status,
 	.reset = cd321x_reset,
 	.switch_power_state = cd321x_switch_power_state,
+	.s2r_enter = cd321x_s2r_enter,
+	.s2r_leave = cd321x_s2r_leave,
 	.connect = cd321x_connect,
 };
 

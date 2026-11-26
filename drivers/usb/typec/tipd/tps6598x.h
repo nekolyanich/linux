@@ -314,6 +314,9 @@ struct tipd_data {
 	int (*reset)(struct tps6598x *tps);
 	int (*connect)(struct tps6598x *tps, u32 status);
 	void (*probe_unplugged)(struct tps6598x *tps);
+	/* Around a suspend to RAM: tell the controller the system sleeps, and resync the port after the wake */
+	void (*s2r_enter)(struct tps6598x *tps);
+	void (*s2r_leave)(struct tps6598x *tps);
 };
 
 struct tps6598x {
@@ -341,6 +344,8 @@ struct tps6598x {
 	struct delayed_work	wq_poll;
 
 	const struct tipd_data *data;
+	/* the S2R entry told the controller (tipd_suspend), so tipd_resume resyncs the port */
+	bool s2r_entered;
 };
 
 /* TPS_REG_USB4_STATUS */

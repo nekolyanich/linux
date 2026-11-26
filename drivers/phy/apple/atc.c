@@ -680,6 +680,8 @@ struct apple_atcphy {
 	bool pipehandler_up;
 	/* restore_after_pd_off: the block lost its state in a sleep with a power cut */
 	bool pd_was_off;
+	/* bench drd5: the usb-drd's reg 5, mapped from resume_early to complete */
+	void __iomem *drd5;
 	/* s2r_assume_cut: from PM_SUSPEND_PREPARE to PM_POST_SUSPEND, keep the mode (see usb3_power_off) */
 	bool sleep_keep_mode;
 	struct notifier_block pm_nb;
@@ -695,6 +697,7 @@ struct apple_atcphy {
 	struct {
 		struct resource *core;
 		struct resource *axi2af;
+		struct resource *pipehandler;
 	} res;
 
 	struct {
@@ -2807,7 +2810,7 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 		{ "lpdptx", &atcphy->regs.lpdptx, NULL },
 		{ "axi2af", &atcphy->regs.axi2af, &atcphy->res.axi2af },
 		{ "usb2phy", &atcphy->regs.usb2phy, NULL },
-		{ "pipehandler", &atcphy->regs.pipehandler, NULL },
+		{ "pipehandler", &atcphy->regs.pipehandler, &atcphy->res.pipehandler },
 	};
 	struct resource *res;
 	void __iomem *addr;
@@ -2870,6 +2873,9 @@ static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
 static bool s2r_assume_cut;
 module_param(s2r_assume_cut, bool, 0444);
 MODULE_PARM_DESC(s2r_assume_cut, "Restore the PHY after a suspend to RAM whose power cut reset it (with dwc3_apple.sleep_stop or sleep_keep_hcd)");
+static bool drd5_restore = true;
+module_param(drd5_restore, bool, 0444);
+MODULE_PARM_DESC(drd5_restore, "bench: write the usb-drd's reg 5 after a real wake as macOS does");
 
 /*
  * Ahead of dwc3-apple's sleep notifier (priority): the mode is kept before dwc3 stops,
@@ -3067,6 +3073,25 @@ static int atcphy_resume_early(struct device *dev)
 		dev_warn(dev, "Failed to park the PIPE after the power cut: %d\n", ret);
 	atcphy->pipehandler_up = false;
 
+	/*
+	 * Bench (ssps, drd5): the usb-drd's ADT reg 5, 16 KiB below the PIPE handler and not in the DT. macOS writes
+	 * +0x10 = 0, +0x0 = 0x101 at the wake before dwc3 leaves reset, +0x14 = 0xd after the xHCI restore (0x131, 2,
+	 * 0xc at the entry; Tanabota notes/sleep/usbc-partner-trace-read.md); Linux never did. Read, then written.
+	 */
+	if (drd5_restore && atcphy->res.pipehandler) {
+		void __iomem *drd5 = ioremap_np(atcphy->res.pipehandler->start - 0x4000, 0x20);
+
+		if (drd5) {
+			u32 c0 = readl(drd5), c10 = readl(drd5 + 0x10), c14 = readl(drd5 + 0x14);
+
+			writel(0, drd5 + 0x10);
+			writel(0x101, drd5);
+			atcphy->drd5 = drd5;
+			dev_info(dev, "s2r: drd5 after the cut +0x0 %#x +0x10 %#x +0x14 %#x, written as macOS\n",
+				 c0, c10, c14);
+		}
+	}
+
 	if (mode == APPLE_ATCPHY_MODE_OFF)
 		return 0;
 	ret = atcphy_configure(atcphy, mode);
@@ -3077,7 +3102,21 @@ static int atcphy_resume_early(struct device *dev)
 	return 0;
 }
 
+/* After every device resumed (the xHCI restored): macOS's last drd5 store, +0x14 = 0xd */
+static void atcphy_complete(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	guard(mutex)(&atcphy->lock);
+	if (!atcphy->drd5)
+		return;
+	writel(0xd, atcphy->drd5 + 0x14);
+	iounmap(atcphy->drd5);
+	atcphy->drd5 = NULL;
+}
+
 static const struct dev_pm_ops atcphy_pm_ops = {
+	.complete = atcphy_complete,
 	LATE_SYSTEM_SLEEP_PM_OPS(atcphy_suspend_late, atcphy_resume_early)
 };
 

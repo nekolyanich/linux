@@ -2274,7 +2274,42 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	return atc_tunnel_set(atcphy, dpin, rate);
 }
 EXPORT_SYMBOL_GPL(apple_atc_dp_tunnel_rate);
-static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+/*
+ * Bench (usbdump): the USB2 PHY, PIPE handler, PHY power and usb-drd reg 5 words, logged at a mode set and around the
+ * cut-restore, to diff a port whose device doesn't enumerate after a wake against the state after boot.
+ */
+static bool usb_regdump = true;
+module_param(usb_regdump, bool, 0644);
+MODULE_PARM_DESC(usb_regdump, "bench: log the USB2 PHY / PIPE / power / drd5 words at a mode set and around a wake");
+
+static void atcphy_regdump(struct apple_atcphy *atcphy, const char *when)
+{
+	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
+	u32 d0 = 0, d10 = 0, d14 = 0;
+
+	if (!usb_regdump || !u || !ph)
+		return;
+	if (atcphy->res.pipehandler) {
+		void __iomem *drd5 = ioremap_np(atcphy->res.pipehandler->start - 0x4000, 0x20);
+
+		if (drd5) {
+			d0 = readl(drd5);
+			d10 = readl(drd5 + 0x10);
+			d14 = readl(drd5 + 0x14);
+			iounmap(drd5);
+		}
+	}
+	dev_info(atcphy->dev,
+		 "usbdump %s: mode %d u2 usbctl %#x ctl %#x sig %#x misctune %#x | ph ovr %#x ovrv %#x mux %#x lock %#x/%#x aon %#x nonsel %#x | pwr ctrl %#x stat %#x misc %#x | drd5 %#x %#x %#x\n",
+		 when, atcphy->mode, readl(u + USB2PHY_USBCTL), readl(u + USB2PHY_CTL), readl(u + USB2PHY_SIG),
+		 readl(u + USB2PHY_MISCTUNE), readl(ph + PIPEHANDLER_OVERRIDE), readl(ph + PIPEHANDLER_OVERRIDE_VALUES),
+		 readl(ph + PIPEHANDLER_MUX_CTRL), readl(ph + PIPEHANDLER_LOCK_REQ), readl(ph + PIPEHANDLER_LOCK_ACK),
+		 readl(ph + PIPEHANDLER_AON_GEN), readl(ph + PIPEHANDLER_NONSELECTED_OVERRIDE),
+		 readl(atcphy->regs.core + ATCPHY_POWER_CTRL), readl(atcphy->regs.core + ATCPHY_POWER_STAT),
+		 readl(atcphy->regs.core + ATCPHY_MISC), d0, d10, d14);
+}
+
+static int __atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
 	int ret = 0;
 	u32 reg;
@@ -2327,6 +2362,15 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	atcphy->mode = mode;
 
 	return 0;
+}
+
+static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	int ret = __atcphy_configure(atcphy, mode);
+
+	if (!ret && mode != APPLE_ATCPHY_MODE_OFF)
+		atcphy_regdump(atcphy, "mode set");
+	return ret;
 }
 
 static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
@@ -3055,6 +3099,7 @@ static int atcphy_resume_early(struct device *dev)
 		return 0;
 	}
 	mode = atcphy->mode;
+	atcphy_regdump(atcphy, "wake, before the restore");
 
 	/*
 	 * The tunnel PLL's teardown while the PHY is still powered: configure's own
@@ -3099,6 +3144,7 @@ static int atcphy_resume_early(struct device *dev)
 		dev_warn(dev, "Failed to restore mode %d after the power cut: %d\n", mode, ret);
 	else
 		dev_info(dev, "s2r: restored mode %d after the power cut\n", mode);
+	atcphy_regdump(atcphy, "wake, after the restore");
 	return 0;
 }
 
@@ -3108,6 +3154,8 @@ static void atcphy_complete(struct device *dev)
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
+		atcphy_regdump(atcphy, "complete");
 	if (!atcphy->drd5)
 		return;
 	writel(0xd, atcphy->drd5 + 0x14);

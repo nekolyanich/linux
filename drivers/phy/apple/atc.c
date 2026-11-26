@@ -3038,10 +3038,16 @@ static int atcphy_resume_early(struct device *dev)
 	if (!atcphy->pd_was_off)
 		return 0;
 	atcphy->pd_was_off = false;
-	/* A refused or aborted entry left the block as it was: nothing to restore. */
-	if (readl(atcphy->regs.pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE) &
-	    PIPEHANDLER_DUMMY_PHY_EN)
+	/*
+	 * A refused or aborted entry left the block as it was: nothing to restore. Not read from the PIPE's dummy-PHY
+	 * bit: its register keeps its value across a real cut (macOS sets it at boot and never again, Tanabota
+	 * notes/sleep/usbc-partner-trace-read.md), so the bit said "aborted" after every real wake and the restore never
+	 * ran: the USB2 PHY stayed off and a device on the port didn't enumerate again until a replug.
+	 */
+	if (!pm_resume_via_firmware()) {
+		dev_info(dev, "s2r: no real wake, the block as it was\n");
 		return 0;
+	}
 	mode = atcphy->mode;
 
 	/*
@@ -3067,7 +3073,7 @@ static int atcphy_resume_early(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Failed to restore mode %d after the power cut: %d\n", mode, ret);
 	else
-		dev_dbg(dev, "restored mode %d after the power cut\n", mode);
+		dev_info(dev, "s2r: restored mode %d after the power cut\n", mode);
 	return 0;
 }
 

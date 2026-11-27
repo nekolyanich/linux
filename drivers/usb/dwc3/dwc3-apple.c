@@ -109,6 +109,10 @@ struct dwc3_apple {
 	enum dwc3_apple_state sleep_state;
 	bool sleep_stopped;
 	bool sleep_wakeup;
+
+	/* keep2: the arms armed for this sleep, and the globals saved before xHCI's CSS */
+	unsigned int keep2_bits;
+	u32 keep2_regs[16];
 };
 
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -557,14 +561,145 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 	return 0;
 }
 
+/*
+ * Bench (Tanabota keep2, with sleep_keep_hcd and phy-apple-atc s2r_assume_cut): a USB device kept
+ * across a suspend to RAM the way macOS 13 keeps it on t6020 (Tanabota
+ * notes/sleep/m2pro-73-usb-keep2.md; aurora #2072's J714s hibernation, ported by function).
+ * Bit 0 (arm A): before xHCI's halt and save (CSS) the core's globals are saved and GUID marked;
+ * the PHY suspends the USB2 PHY (MISCTUNE refclk gate, CTL 0) instead of powering it off and holds
+ * the core in reset; at the wake the PHY gives the USB2 PHY back and releases the reset, and
+ * here a core that lost its registers gets its globals written back with no dwc3_core_init()
+ * soft reset, then xHCI restores its state (CRS) instead of starting over.
+ * Bit 1 (arm B, implies A): plus GCTL's hibernation enable and the usb-drd's power control
+ * handshake in the PHY (D3 at the entry, D0 at the wake).
+ * Any failure falls back to the core set up again and xHCI starting over (sleep_keep_hcd's).
+ */
+static unsigned int keep2;
+module_param(keep2, uint, 0644);
+MODULE_PARM_DESC(keep2, "bench: keep a USB device across a suspend to RAM as macOS (bit 0: USB2 PHY suspended and the globals restored without a soft reset; bit 1: plus the power control D3/D0)");
+
+/* The usb2 PHY's set_mode submode that hands phy-apple-atc this sleep's keep2 arms */
+#define APPLE_ATC_USB2_KEEP2		0x6b320000
+#define DWC3_APPLE_KEEP2_GUID		0x6b320002
+#define DWC3_APPLE_HIB_PWRDNSCALE	0xd
+
+/* Written back in dwc3_core_init()'s order; GUID last */
+static const u32 dwc3_apple_keep2_offs[] = {
+	DWC3_GSBUSCFG0, DWC3_GSBUSCFG1, DWC3_GUSB2PHYCFG(0), DWC3_GUSB3PIPECTL(0), DWC3_GCTL,
+	DWC3_GUCTL, DWC3_GUCTL1, DWC3_GUCTL2, DWC3_GUCTL3, DWC3_GFLADJ, DWC3_GTXTHRCFG,
+	DWC3_GRXTHRCFG, DWC3_GEVNTADRLO(0), DWC3_GEVNTADRHI(0), DWC3_GEVNTSIZ(0),
+};
+static_assert(ARRAY_SIZE(dwc3_apple_keep2_offs) <= ARRAY_SIZE(((struct dwc3_apple *)0)->keep2_regs));
+
+/* No appledwc->lock, as pre_host_resume: dpm holds the xHCI device's lock */
+static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
+{
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	unsigned int bits = keep2 & 3;
+	int i, ret;
+	u32 reg;
+
+	appledwc->keep2_bits = 0;
+	if (!bits || READ_ONCE(appledwc->state) != DWC3_APPLE_HOST ||
+	    pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+	if (bits & 2)
+		bits |= 1;
+	if (reset_control_status(appledwc->reset) != 0) {
+		dev_info(appledwc->dev, "keep2: off: the core is not running\n");
+		return 0;
+	}
+
+	if (bits & 2) {
+		/* macOS sets these at the core's start: without them D3 saves nothing (#2072) */
+		reg = dwc3_readl(dwc, DWC3_GCTL);
+		reg &= ~DWC3_GCTL_PWRDNSCALE_MASK;
+		reg |= DWC3_GCTL_PWRDNSCALE(DWC3_APPLE_HIB_PWRDNSCALE) | DWC3_GCTL_GBLHIBERNATIONEN;
+		dwc3_writel(dwc, DWC3_GCTL, reg);
+	}
+	for (i = 0; i < ARRAY_SIZE(dwc3_apple_keep2_offs); i++)
+		appledwc->keep2_regs[i] = dwc3_readl(dwc, dwc3_apple_keep2_offs[i]);
+
+	ret = phy_set_mode_ext(dwc->usb2_generic_phy[0], PHY_MODE_USB_HOST,
+			       APPLE_ATC_USB2_KEEP2 | bits);
+	if (ret) {
+		dev_info(appledwc->dev, "keep2: off: the PHY refused the arms (%d), sleep_keep_hcd's path\n",
+			 ret);
+		return 0;
+	}
+	dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_KEEP2_GUID);
+	appledwc->keep2_bits = bits;
+	dev_info(appledwc->dev, "keep2: entry, arm %s: globals saved (GCTL %#x, GUSB2PHYCFG %#x), GUID marked\n",
+		 bits & 2 ? "B" : "A", appledwc->keep2_regs[4], appledwc->keep2_regs[2]);
+	return 0;
+}
+
+/* The core's globals written back after it lost its registers, with no core soft reset (#2072) */
+static void dwc3_apple_keep2_restore(struct dwc3_apple *appledwc)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(dwc3_apple_keep2_offs); i++)
+		dwc3_writel(dwc, dwc3_apple_keep2_offs[i], appledwc->keep2_regs[i]);
+	dwc3_writel(dwc, DWC3_GUID, LINUX_VERSION_CODE);
+	dwc3_apple_setup_cio(appledwc);
+	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
+}
+
+static int dwc3_apple_keep2_resume(struct dwc3_apple *appledwc, unsigned int bits)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+	int held, ret;
+	bool kept;
+	u32 guid;
+
+	held = reset_control_status(appledwc->reset);
+	if (held < 0) {
+		/* The PHY found the core unpowered after D3: an access would be an SError */
+		dev_err(appledwc->dev, "keep2: fail: the PHY reports the core unpowered (%d), xHCI kept away\n",
+			held);
+		return -EIO;
+	}
+	if (held) {
+		ret = dwc3_apple_core_reinit(appledwc);
+		if (ret) {
+			dev_err(appledwc->dev, "keep2: fail: fallback core reinit failed: %d\n", ret);
+			return ret;
+		}
+		dev_info(appledwc->dev, "keep2: fallback: the PHY restored the old way (core held in reset), core set up again, xHCI starts over\n");
+		return 1;
+	}
+
+	guid = dwc3_readl(dwc, DWC3_GUID);
+	kept = guid == DWC3_APPLE_KEEP2_GUID;
+	if (kept)
+		dwc3_writel(dwc, DWC3_GUID, LINUX_VERSION_CODE);
+	else
+		dwc3_apple_keep2_restore(appledwc);
+	dwc3_enable_susphy(dwc, true);
+	/* A PHY restored after the cut parked the PIPE: route it to USB3 before xHCI starts (no-op if up). */
+	ret = phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_HOST);
+	if (ret)
+		dev_warn(appledwc->dev, "keep2: USB3 PHY setup failed after the sleep, USB2 only: %d\n", ret);
+	dev_info(appledwc->dev, "keep2: wake, arm %s: core %s (GUID %#x, GCTL %#x), no soft reset, xHCI restores its state\n",
+		 bits & 2 ? "B" : "A", kept ? "kept its registers" : "lost them: globals written back",
+		 guid, dwc3_readl(dwc, DWC3_GCTL));
+	return 0;
+}
+
 static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 {
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	unsigned int bits = appledwc->keep2_bits;
 	int held, ret;
 	u32 guid = 0;
 
+	appledwc->keep2_bits = 0;
 	if (READ_ONCE(appledwc->state) != DWC3_APPLE_HOST)
 		return 0;
+	if (bits)
+		return dwc3_apple_keep2_resume(appledwc, bits);
 	held = reset_control_status(appledwc->reset);
 	if (held < 0) {
 		dev_err(appledwc->dev, "keep_hcd: no reset status (%d): xHCI resumes as it is\n", held);
@@ -587,6 +722,7 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 }
 
 static const struct dwc3_glue_ops dwc3_apple_keep_glue_ops = {
+	.pre_host_suspend = dwc3_apple_pre_host_suspend,
 	.pre_host_resume = dwc3_apple_pre_host_resume,
 };
 

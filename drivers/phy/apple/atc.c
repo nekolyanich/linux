@@ -522,6 +522,31 @@ enum atcphy_lane_mode {
 #define USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
 #define USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
 
+/*
+ * The usb-drd's ADT reg 5, 16 KiB below the PIPE handler, not in the DT: its power control
+ * ("pwrctl", aurora #2072's names; macOS 13's t6020 stores match it, Tanabota
+ * notes/sleep/m2pro-73-usb-keep-2072.md)
+ */
+#define ATC_PWRCTL_FROM_PIPEHANDLER	0x4000
+#define ATC_PWRCTL_CFG			0x00
+#define ATC_PWRCTL_CFG_STATE_REQ	GENMASK(5, 4)
+#define ATC_PWRCTL_STATUS		0x04
+#define ATC_PWRCTL_STATUS_SLEEP		BIT(20)
+#define ATC_PWRCTL_EVENTS		0x08
+#define ATC_PWRCTL_ENABLE		0x10
+#define ATC_PWRCTL_CLEAR		0x14
+#define ATC_PWRCTL_EVENT_D0_ON		BIT(0)
+#define ATC_PWRCTL_EVENT_VDD_OFF	BIT(1)
+#define ATC_PWRCTL_EVENT_WAKE		GENMASK(3, 2)
+#define ATC_PWRCTL_TIMEOUT_US		200000
+
+/* dwc3-apple's keep2 submode for the usb2 PHY's set_mode (bench), the arms in bits 1:0 */
+#define ATC_USB2_KEEP2			0x6b320000
+#define ATC_KEEP2_A			BIT(0)
+#define ATC_KEEP2_B			BIT(1)
+
+static bool s2r_assume_cut;
+
 enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
 	ATCPHY_GENERATION_T8122,
@@ -685,6 +710,17 @@ struct apple_atcphy {
 	/* s2r_assume_cut: from PM_SUSPEND_PREPARE to PM_POST_SUSPEND, keep the mode (see usb3_power_off) */
 	bool sleep_keep_mode;
 	struct notifier_block pm_nb;
+	/*
+	 * bench keep2 (dwc3_apple.keep2): the arms dwc3-apple asked for this sleep, the arms the
+	 * entry carried out, the usb2 PHY's power on skipped by a restore, the power control's
+	 * last clear pending for complete, a core found unpowered after D3, the usb-drd's reg 5
+	 */
+	u8 keep2_req;
+	u8 keep2_slept;
+	bool keep2_skip_usb2_on;
+	bool keep2_clear;
+	bool keep2_faulted;
+	void __iomem *pwrctl;
 
 	struct {
 		void __iomem *core;
@@ -1875,6 +1911,9 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 
 static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
 {
+	/* keep2: a restore after the cut with the USB2 PHY kept (suspended, given back) */
+	if (atcphy->keep2_skip_usb2_on)
+		return;
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
 	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
 		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
@@ -2381,9 +2420,23 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
+		if ((submode & ~(ATC_KEEP2_A | ATC_KEEP2_B)) == ATC_USB2_KEEP2) {
+			/* bench keep2: dwc3-apple's arms for this sleep (see atcphy_keep2_enter) */
+			if (!s2r_assume_cut || !atcphy->hw->restore_after_pd_off || !atcphy->res.pipehandler)
+				return -EOPNOTSUPP;
+			if ((submode & ATC_KEEP2_B) && !atcphy->pwrctl) {
+				atcphy->pwrctl = ioremap_np(atcphy->res.pipehandler->start -
+							    ATC_PWRCTL_FROM_PIPEHANDLER, 0x20);
+				if (!atcphy->pwrctl)
+					return -ENOMEM;
+			}
+			atcphy->keep2_req = submode & (ATC_KEEP2_A | ATC_KEEP2_B);
+			return 0;
+		}
 		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	case PHY_MODE_USB_DEVICE:
+		atcphy->keep2_req = 0;
 		clear32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	default:
@@ -2600,6 +2653,8 @@ static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned
 	guard(mutex)(&atcphy->lock);
 
 	_atcphy_dwc3_reset_assert(atcphy);
+	atcphy->keep2_req = 0;
+	atcphy->keep2_faulted = false;
 
 	if (atcphy->pipehandler_up) {
 		ret = atcphy_configure_pipehandler_dummy(atcphy);
@@ -2634,6 +2689,9 @@ static int atcphy_dwc3_reset_status(struct reset_controller_dev *rcdev, unsigned
 
 	guard(mutex)(&atcphy->lock);
 
+	/* keep2: no D0_ON after D3, still SLEEP: the core may be unpowered, keep dwc3 away */
+	if (atcphy->keep2_faulted)
+		return -EIO;
 	return !(readl(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN) &
 		 PIPEHANDLER_AON_GEN_DWC3_RESET_N);
 }
@@ -2914,7 +2972,6 @@ static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
  * the two with it, or neither. With it on, a resume restores only after a real
  * cut, told by the dummy-PHY bit park_dummy_phy keeps set having reset to 0.
  */
-static bool s2r_assume_cut;
 module_param(s2r_assume_cut, bool, 0444);
 MODULE_PARM_DESC(s2r_assume_cut, "Restore the PHY after a suspend to RAM whose power cut reset it (with dwc3_apple.sleep_stop or sleep_keep_hcd)");
 static bool drd5_restore = true;
@@ -3041,6 +3098,163 @@ static int atcphy_crumb_index(struct device *dev)
 	return n < 4 ? n : -1;
 }
 
+/*
+ * bench keep2 (dwc3_apple.keep2; Tanabota notes/sleep/m2pro-73-usb-keep2.md): the entry as macOS 13
+ * on t6020, after xHCI's halt and save (CSS, in its suspend, before every suspend_late). Arm B:
+ * D3 asked for at the usb-drd's power control, VDD_OFF awaited and cleared, the wake events
+ * armed, SLEEP awaited (macOS: CFG 0x131, CLEAR 2, ENABLE 0xc). Both arms: the core held in
+ * reset (AON_GEN 0) and the USB2 PHY suspended, not powered off (MISCTUNE refclk gate, CTL 0),
+ * in macOS's order. A D3 that fails asks D0 again and leaves the entry as sleep_keep_hcd's.
+ */
+static void atcphy_keep2_d0_request(struct apple_atcphy *atcphy)
+{
+	writel(0, atcphy->pwrctl + ATC_PWRCTL_ENABLE);
+	writel(readl(atcphy->pwrctl + ATC_PWRCTL_CFG) & ~ATC_PWRCTL_CFG_STATE_REQ,
+	       atcphy->pwrctl + ATC_PWRCTL_CFG);
+}
+
+static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
+{
+	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
+	u32 cfg = 0, events = 0, status = 0;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (!(readl(ph + PIPEHANDLER_AON_GEN) & PIPEHANDLER_AON_GEN_DWC3_RESET_N)) {
+		dev_info(atcphy->dev, "keep2: off: the core is in reset at the entry\n");
+		return -ENODEV;
+	}
+	atcphy_regdump(atcphy, "keep2 entry");
+	if (bits & ATC_KEEP2_B) {
+		cfg = readl(atcphy->pwrctl + ATC_PWRCTL_CFG);
+		writel(cfg | ATC_PWRCTL_CFG_STATE_REQ, atcphy->pwrctl + ATC_PWRCTL_CFG);
+		ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_EVENTS, events,
+					 events & ATC_PWRCTL_EVENT_VDD_OFF, 100, ATC_PWRCTL_TIMEOUT_US);
+		if (!ret) {
+			writel(ATC_PWRCTL_EVENT_VDD_OFF, atcphy->pwrctl + ATC_PWRCTL_CLEAR);
+			writel(ATC_PWRCTL_EVENT_WAKE, atcphy->pwrctl + ATC_PWRCTL_ENABLE);
+			ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_STATUS, status,
+						 status & ATC_PWRCTL_STATUS_SLEEP, 100,
+						 ATC_PWRCTL_TIMEOUT_US);
+		}
+		if (ret) {
+			dev_warn(atcphy->dev, "keep2: fail: no D3 (cfg %#x, events %#x, status %#x): D0 again, sleep_keep_hcd's entry\n",
+				 cfg, events, status);
+			atcphy_keep2_d0_request(atcphy);
+			return ret;
+		}
+	}
+	/* macOS: AON_GEN 0, then usb2phy MISCTUNE 0x408c0813, CTL 0 */
+	clear32(ph + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	set32(u + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	clear32(u + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	dev_info(atcphy->dev, "keep2: entry, arm %s: %s, core in reset, USB2 PHY suspended (ctl %#x misctune %#x)\n",
+		 bits & ATC_KEEP2_B ? "B" : "A",
+		 bits & ATC_KEEP2_B ? "D3 (pwrctl cfg, events, status below)" : "no D3",
+		 readl(u + USB2PHY_CTL), readl(u + USB2PHY_MISCTUNE));
+	if (bits & ATC_KEEP2_B)
+		dev_info(atcphy->dev, "keep2: D3: cfg %#x -> %#x, events %#x, status %#x\n", cfg,
+			 readl(atcphy->pwrctl + ATC_PWRCTL_CFG), events, status);
+	return 0;
+}
+
+/*
+ * The wake, in resume_early (before dwc3-apple's pre_host_resume). Arm B: ENABLE 0, D0 asked
+ * for; a power control reading all zeros lost its state. Both: the USB2 PHY given back (CTL
+ * APB reset released, MISCTUNE refclk gate off; MISCTUNE without the gate = its registers
+ * lost); after a real cut the PHY core restored in its mode without the USB2 power cycle;
+ * the core's reset released (AON_GEN 1); arm B: D0_ON awaited (no D0_ON and still SLEEP:
+ * unpowered, -ENODEV). CLEAR 0xd at complete, after the xHCI restore, as macOS. A non-zero
+ * return other than -ENODEV falls back to the sleep_keep_hcd restore.
+ */
+static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
+{
+	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
+	bool cut = pm_resume_via_firmware();
+	u32 cfg = 0, status = 0, events = 0, misc;
+	enum atcphy_mode mode = atcphy->mode;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	atcphy_regdump(atcphy, "keep2 wake");
+	if (bits & ATC_KEEP2_B) {
+		cfg = readl(atcphy->pwrctl + ATC_PWRCTL_CFG);
+		status = readl(atcphy->pwrctl + ATC_PWRCTL_STATUS);
+		events = readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS);
+		atcphy_keep2_d0_request(atcphy);
+		if (!cfg && !status && !events) {
+			dev_info(atcphy->dev, "keep2: fallback: the power control lost its state\n");
+			return -ENODATA;
+		}
+	}
+	misc = readl(u + USB2PHY_MISCTUNE);
+	if (!(misc & USB2PHY_MISCTUNE_REFCLK_GATE_OFF)) {
+		dev_info(atcphy->dev, "keep2: fallback: the USB2 PHY lost its registers (ctl %#x misctune %#x)\n",
+			 readl(u + USB2PHY_CTL), misc);
+		return -ENODATA;
+	}
+	/* macOS: CTL 0x4, MISCTUNE 0x8c0813; no USBCTL or SIG store */
+	set32(u + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	clear32(u + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+
+	if (cut) {
+		/* as the sleep_keep_hcd restore, with the core held in reset since the entry */
+		atc_tunnel_restore(atcphy);
+		ret = atcphy_power_off(atcphy);
+		if (ret)
+			dev_warn(atcphy->dev, "keep2: PHY did not power down after the power cut: %d\n", ret);
+		atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+		ret = atcphy_configure_pipehandler_dummy(atcphy);
+		atcphy->pipehandler_up = false;
+		if (ret) {
+			dev_warn(atcphy->dev, "keep2: fallback: the PIPE didn't park after the cut: %d\n", ret);
+			atcphy->mode = mode;
+			return ret;
+		}
+		if (mode != APPLE_ATCPHY_MODE_OFF) {
+			atcphy->keep2_skip_usb2_on = true;
+			ret = atcphy_configure(atcphy, mode);
+			atcphy->keep2_skip_usb2_on = false;
+			if (ret) {
+				dev_warn(atcphy->dev, "keep2: fallback: mode %d not restored after the cut: %d\n",
+					 mode, ret);
+				atcphy->mode = mode;
+				return ret;
+			}
+		}
+	}
+
+	clear32(ph + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+	set32(ph + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+
+	if (bits & ATC_KEEP2_B) {
+		ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_EVENTS, events,
+					 events & ATC_PWRCTL_EVENT_D0_ON, 100, ATC_PWRCTL_TIMEOUT_US);
+		atcphy->keep2_clear = true;
+		if (ret) {
+			status = readl(atcphy->pwrctl + ATC_PWRCTL_STATUS);
+			if (status & ATC_PWRCTL_STATUS_SLEEP) {
+				dev_err(atcphy->dev, "keep2: fail: no D0_ON and still SLEEP (events %#x status %#x): the core may be unpowered, dwc3 kept away\n",
+					events, status);
+				clear32(ph + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+				atcphy->keep2_faulted = true;
+				return -ENODEV;
+			}
+			dev_warn(atcphy->dev, "keep2: no D0_ON but out of SLEEP (events %#x status %#x)\n",
+				 events, status);
+		}
+	}
+	dev_info(atcphy->dev, "keep2: wake, arm %s: %s, USB2 PHY given back, PHY %s, core out of reset\n",
+		 bits & ATC_KEEP2_B ? "B" : "A",
+		 bits & ATC_KEEP2_B ? "D0 (pwrctl before: cfg, status, events below)" : "no D0",
+		 cut ? "restored after the cut" : "as it was (no real wake)");
+	if (bits & ATC_KEEP2_B)
+		dev_info(atcphy->dev, "keep2: D0: before cfg %#x status %#x, events now %#x\n", cfg,
+			 status, events);
+	atcphy_regdump(atcphy, "keep2 wake, after");
+	return 0;
+}
+
 static int __atcphy_suspend_late(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
@@ -3055,6 +3269,10 @@ static int __atcphy_suspend_late(struct device *dev)
 	if (s2r_assume_cut && atcphy->hw->restore_after_pd_off &&
 	    pm_suspend_target_state == PM_SUSPEND_MEM)
 		atcphy->pd_was_off = true;
+	if (atcphy->pd_was_off && atcphy->keep2_req &&
+	    !atcphy_keep2_enter(atcphy, atcphy->keep2_req))
+		atcphy->keep2_slept = atcphy->keep2_req;
+	atcphy->keep2_req = 0;
 	return 0;
 }
 
@@ -3085,9 +3303,22 @@ static int atcphy_resume_early(struct device *dev)
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
+	atcphy->keep2_req = 0;
 	if (!atcphy->pd_was_off)
 		return 0;
 	atcphy->pd_was_off = false;
+	if (atcphy->keep2_slept) {
+		u8 bits = atcphy->keep2_slept;
+
+		atcphy->keep2_slept = 0;
+		ret = atcphy_keep2_wake(atcphy, bits);
+		if (!ret)
+			return 0;
+		if (ret != -ENODEV)
+			dev_info(dev, "keep2: fallback: sleep_keep_hcd's restore (%d)\n", ret);
+		/* The entry changed the block: restore it even after an aborted sleep */
+		goto restore;
+	}
 	/*
 	 * A refused or aborted entry left the block as it was: nothing to restore. Not read from the PIPE's dummy-PHY
 	 * bit: its register keeps its value across a real cut (macOS sets it at boot and never again, Tanabota
@@ -3098,6 +3329,7 @@ static int atcphy_resume_early(struct device *dev)
 		dev_info(dev, "s2r: no real wake, the block as it was\n");
 		return 0;
 	}
+restore:
 	mode = atcphy->mode;
 	atcphy_regdump(atcphy, "wake, before the restore");
 
@@ -3156,6 +3388,13 @@ static void atcphy_complete(struct device *dev)
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_regdump(atcphy, "complete");
+	if (atcphy->keep2_clear) {
+		/* keep2 arm B: macOS's last power control store, after the xHCI restore */
+		atcphy->keep2_clear = false;
+		writel(ATC_PWRCTL_EVENT_D0_ON | ATC_PWRCTL_EVENT_WAKE, atcphy->pwrctl + ATC_PWRCTL_CLEAR);
+		dev_info(dev, "keep2: complete: power control events cleared (0xd), events now %#x\n",
+			 readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS));
+	}
 	if (!atcphy->drd5)
 		return;
 	writel(0xd, atcphy->drd5 + 0x14);

@@ -607,6 +607,30 @@ void apple_sleep_usb_set_asleep(bool asleep)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_usb_set_asleep);
 
+/*
+ * Bench keep2 (Tanabota notes/sleep/m2pro-73-aura-aurora-gap.md item 1): the ATC ports whose host sleeps in place,
+ * by atc index. macOS keeps ATC2_USB_AON on through the commit (0x3ff), and the usb-drd's power control (keep2's D3)
+ * lives in it; sleep-seq's table lowers atc1-3_usb_aon unconditionally. A port set here keeps its row skipped.
+ */
+static unsigned long sleep_usb_aon_kept;
+
+void apple_sleep_usb_aon_keep(unsigned int atc, bool keep)
+{
+	if (atc >= BITS_PER_LONG)
+		return;
+	if (keep)
+		set_bit(atc, &sleep_usb_aon_kept);
+	else
+		clear_bit(atc, &sleep_usb_aon_kept);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_usb_aon_keep);
+
+bool apple_sleep_usb_aon_kept(unsigned int atc)
+{
+	return atc < BITS_PER_LONG && test_bit(atc, &sleep_usb_aon_kept);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_usb_aon_kept);
+
 static unsigned long sleep_usb_wake_ports;
 
 void apple_sleep_usb_set_wake_ports(unsigned long ports)

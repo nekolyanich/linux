@@ -85,6 +85,9 @@ bool apple_sleep_commit_stops_coprocs(void);
  * and clears it at the wake.
  */
 void apple_sleep_usb_set_asleep(bool asleep);
+/* bench keep2: keep atcN_usb_aon on through the commit (the port's host sleeps in place) */
+void apple_sleep_usb_aon_keep(unsigned int atc, bool keep);
+bool apple_sleep_usb_aon_kept(unsigned int atc);
 
 /*
  * The USB host is up, as macOS's USB_SLP_DDR vote has it: from the host's start to its stop,
@@ -279,6 +282,15 @@ static inline bool apple_sleep_commit_stops_coprocs(void)
 
 static inline void apple_sleep_usb_set_asleep(bool asleep)
 {
+}
+
+static inline void apple_sleep_usb_aon_keep(unsigned int atc, bool keep)
+{
+}
+
+static inline bool apple_sleep_usb_aon_kept(unsigned int atc)
+{
+	return false;
 }
 
 static inline void apple_sleep_usb_slp_ddr(bool up)

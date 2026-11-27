@@ -1865,6 +1865,8 @@ static void aseq_entry2(struct apple_sleep_seq *s)
 	aseq_entries++;
 }
 
+static bool aseq_usb_aon_kept(const struct apple_sleep_op *op);
+
 static void aseq_op_run(struct apple_sleep_seq *s, const struct apple_sleep_op *op, u64 found,
 			unsigned int step)
 {
@@ -1928,6 +1930,10 @@ static void aseq_op_run(struct apple_sleep_seq *s, const struct apple_sleep_op *
 		/* The read is aseq_run's, saved in saved[]: nothing to write */
 		break;
 	case SEQ_PS_LOWER:
+		if (aseq_usb_aon_kept(op)) {
+			pr_info("apple-sleep-seq: keep2: %s skipped, the port's host sleeps in place\n", op->what);
+			break;
+		}
 		/* As macOS writes PMP: 0xf0f00ff, then 0xf0f03f0. Writing the flags clears them. */
 		v = found & ~(PS_AUTO_ENABLE | PS_FLAGS);
 		writel(v, reg);
@@ -3752,6 +3758,19 @@ enum {
 	T6020_CORE6, T6020_CORE7, T6020_CORE8, T6020_CORE9, T6020_CORE10, T6020_CORE11,
 	T6020_BLOCKS
 };
+
+/* bench keep2: atc1-3_usb_aon (AON +0x98/+0xa0/+0xa8) left on for a port whose host sleeps in place */
+static bool aseq_usb_aon_kept(const struct apple_sleep_op *op)
+{
+	if (op->blk != T6020_AON)
+		return false;
+	switch (op->off) {
+	case 0x98: return apple_sleep_usb_aon_kept(1);
+	case 0xa0: return apple_sleep_usb_aon_kept(2);
+	case 0xa8: return apple_sleep_usb_aon_kept(3);
+	}
+	return false;
+}
 
 static const char *const t6020_blocks[T6020_BLOCKS] = {
 	[T6020_PMGR] = "pmgr", [T6020_AON] = "aon", [T6020_SOC] = "soc-east",

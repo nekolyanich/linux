@@ -39,6 +39,7 @@
 #include <linux/reset-controller.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/suspend.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/types.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/typec.h>
@@ -3270,8 +3271,12 @@ static int __atcphy_suspend_late(struct device *dev)
 	    pm_suspend_target_state == PM_SUSPEND_MEM)
 		atcphy->pd_was_off = true;
 	if (atcphy->pd_was_off && atcphy->keep2_req &&
-	    !atcphy_keep2_enter(atcphy, atcphy->keep2_req))
+	    !atcphy_keep2_enter(atcphy, atcphy->keep2_req)) {
 		atcphy->keep2_slept = atcphy->keep2_req;
+		/* its usb_aon (the power control's domain) stays on through the commit, as macOS */
+		if (atcphy->res.pipehandler)
+			apple_sleep_usb_aon_keep(((atcphy->res.pipehandler->start >> 32) - 7) / 4, true);
+	}
 	atcphy->keep2_req = 0;
 	return 0;
 }
@@ -3311,6 +3316,8 @@ static int atcphy_resume_early(struct device *dev)
 		u8 bits = atcphy->keep2_slept;
 
 		atcphy->keep2_slept = 0;
+		if (atcphy->res.pipehandler)
+			apple_sleep_usb_aon_keep(((atcphy->res.pipehandler->start >> 32) - 7) / 4, false);
 		ret = atcphy_keep2_wake(atcphy, bits);
 		if (!ret)
 			return 0;

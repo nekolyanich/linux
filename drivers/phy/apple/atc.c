@@ -551,6 +551,11 @@ enum atcphy_lane_mode {
 
 static bool s2r_assume_cut;
 
+/* bench keep2 arm C: dwc3-apple's arm B with macOS's wake order and the pwrctl +0x18 restore pulse */
+static bool keep2_c;
+module_param(keep2_c, bool, 0644);
+MODULE_PARM_DESC(keep2_c, "bench: with dwc3_apple.keep2=2, run arm C (macOS's wake order with the pwrctl restore pulse)");
+
 enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
 	ATCPHY_GENERATION_T8122,
@@ -2428,8 +2433,9 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 			/* bench keep2: dwc3-apple's arms for this sleep (see atcphy_keep2_enter) */
 			if (!s2r_assume_cut || !atcphy->hw->restore_after_pd_off || !atcphy->res.pipehandler)
 				return -EOPNOTSUPP;
-			if (submode & ATC_KEEP2_C)
-				submode |= ATC_KEEP2_B;
+			/* arm C rides on dwc3-apple's arm B (keep2=2), switched here: modules-only on NixOS */
+			if (keep2_c && (submode & ATC_KEEP2_B))
+				submode |= ATC_KEEP2_C;
 			if ((submode & ATC_KEEP2_B) && !atcphy->pwrctl) {
 				atcphy->pwrctl = ioremap_np(atcphy->res.pipehandler->start -
 							    ATC_PWRCTL_FROM_PIPEHANDLER, 0x20);

@@ -576,7 +576,7 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
  */
 static unsigned int keep2;
 module_param(keep2, uint, 0644);
-MODULE_PARM_DESC(keep2, "bench: keep a USB device across a suspend to RAM as macOS (bit 0: USB2 PHY suspended and the globals restored without a soft reset; bit 1: plus the power control D3/D0; bit 2: plus macOS's wake order with the restore pulse)");
+MODULE_PARM_DESC(keep2, "bench: keep a USB device across a suspend to RAM as macOS (bit 0: USB2 PHY suspended and the globals restored without a soft reset; bit 1: plus the power control D3/D0)");
 
 /* The usb2 PHY's set_mode submode that hands phy-apple-atc this sleep's keep2 arms */
 #define APPLE_ATC_USB2_KEEP2		0x6b320000
@@ -595,7 +595,7 @@ static_assert(ARRAY_SIZE(dwc3_apple_keep2_offs) <= ARRAY_SIZE(((struct dwc3_appl
 static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
 {
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
-	unsigned int bits = keep2 & 7;
+	unsigned int bits = keep2 & 3;
 	int i, ret;
 	u32 reg;
 
@@ -603,8 +603,6 @@ static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
 	if (!bits || READ_ONCE(appledwc->state) != DWC3_APPLE_HOST ||
 	    pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
-	if (bits & 4)
-		bits |= 2;
 	if (bits & 2)
 		bits |= 1;
 	if (reset_control_status(appledwc->reset) != 0) {
@@ -632,7 +630,7 @@ static int dwc3_apple_pre_host_suspend(struct dwc3 *dwc)
 	dwc3_writel(dwc, DWC3_GUID, DWC3_APPLE_KEEP2_GUID);
 	appledwc->keep2_bits = bits;
 	dev_info(appledwc->dev, "keep2: entry, arm %s: globals saved (GCTL %#x, GUSB2PHYCFG %#x), GUID marked\n",
-		 bits & 4 ? "C" : bits & 2 ? "B" : "A", appledwc->keep2_regs[4], appledwc->keep2_regs[2]);
+		 bits & 2 ? "B" : "A", appledwc->keep2_regs[4], appledwc->keep2_regs[2]);
 	return 0;
 }
 
@@ -685,7 +683,7 @@ static int dwc3_apple_keep2_resume(struct dwc3_apple *appledwc, unsigned int bit
 	if (ret)
 		dev_warn(appledwc->dev, "keep2: USB3 PHY setup failed after the sleep, USB2 only: %d\n", ret);
 	dev_info(appledwc->dev, "keep2: wake, arm %s: core %s (GUID %#x, GCTL %#x), no soft reset, xHCI restores its state\n",
-		 bits & 4 ? "C" : bits & 2 ? "B" : "A", kept ? "kept its registers" : "lost them: globals written back",
+		 bits & 2 ? "B" : "A", kept ? "kept its registers" : "lost them: globals written back",
 		 guid, dwc3_readl(dwc, DWC3_GCTL));
 	return 0;
 }

@@ -3199,6 +3199,8 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
  * unpowered, -ENODEV). CLEAR 0xd at complete, after the xHCI restore, as macOS. A non-zero
  * return other than -ENODEV falls back to the sleep_keep_hcd restore.
  */
+static void atcphy_pwrctl_probe(struct device *dev, const char *when);
+
 static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 {
 	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
@@ -3236,8 +3238,15 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 	 * reset released, then CLEAR 0xd before xHCI.
 	 */
 	/* the PHY core comes back inside the window (macOS W-c/W-d/W-e: POWER_CTRL up within it) */
-	if (bits & ATC_KEEP2_C)
+	if (bits & ATC_KEEP2_C) {
+		u32 r1c;
+
 		writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+		/* probe: macOS W-g read D3 only inside this window (+0x18 1, +0x1c 1) */
+		atcphy_pwrctl_probe(atcphy->dev, "window open");
+		readl_poll_timeout(atcphy->pwrctl + 0x1c, r1c, r1c & 1, 50, 5000);
+		atcphy_pwrctl_probe(atcphy->dev, "window, +0x1c polled");
+	}
 
 	if (cut && (bits & ATC_KEEP2_C) && keep2_c_phy) {
 		/* macOS W-c/W-d/W-e: POWER_CTRL up only, no tunables, no PIPE mux/lock, no mode set */
@@ -3283,6 +3292,7 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 
 	if (bits & ATC_KEEP2_C) {
 		usleep_range(1000, 1200);
+		atcphy_pwrctl_probe(atcphy->dev, "window, PHY up");
 		writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
 		atcphy_keep2_d0_request(atcphy);
 		dev_info(atcphy->dev, "keep2: C: PHY back inside the +0x18 window, D0 asked (cfg %#x status %#x events %#x)\n",

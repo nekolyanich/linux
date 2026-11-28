@@ -3145,11 +3145,19 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 		if (!ret) {
 			writel(ATC_PWRCTL_EVENT_VDD_OFF, atcphy->pwrctl + ATC_PWRCTL_CLEAR);
 			writel(ATC_PWRCTL_EVENT_WAKE, atcphy->pwrctl + ATC_PWRCTL_ENABLE);
-			/* arm C: macOS W-d pulses +0x18 right after ENABLE 0xc too (2.7 ms), then AON_GEN 0 */
+			/*
+			 * arm C: macOS W-d/W-e set +0x18 right after ENABLE 0xc, power the PHY core
+			 * down inside it (POWER_CTRL 0xb, 0xf, 0x7, 0x5, 0x4), then clear it (~2.7 ms)
+			 */
 			if (bits & ATC_KEEP2_C) {
+				int pret;
+
 				writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
-				usleep_range(2700, 3000);
+				pret = atcphy_power_off(atcphy);
+				usleep_range(1000, 1200);
 				writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+				dev_info(atcphy->dev, "keep2: C: PHY core powered down inside the +0x18 window (%d)\n",
+					 pret);
 			}
 			ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_STATUS, status,
 						 status & ATC_PWRCTL_STATUS_SLEEP, 100,
@@ -3217,19 +3225,13 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 	clear32(u + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 
 	/*
-	 * Arm C, macOS's order (W-c, a device on the port): RESTORE 1 for ~3.8 ms right after the
-	 * USB2 PHY, then ENABLE 0 and D0, then the core's reset released, then CLEAR 0xd before xHCI.
+	 * Arm C, macOS's order (W-c/W-d/W-e, a device on the port): RESTORE 1 right after the USB2
+	 * PHY, the PHY core powered up inside it, RESTORE 0, then ENABLE 0 and D0, then the core's
+	 * reset released, then CLEAR 0xd before xHCI.
 	 */
-	if (bits & ATC_KEEP2_C) {
+	/* the PHY core comes back inside the window (macOS W-c/W-d/W-e: POWER_CTRL up within it) */
+	if (bits & ATC_KEEP2_C)
 		writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
-		usleep_range(3800, 4200);
-		writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
-		atcphy_keep2_d0_request(atcphy);
-		dev_info(atcphy->dev, "keep2: C: restore pulse done, D0 asked (cfg %#x status %#x events %#x)\n",
-			 readl(atcphy->pwrctl + ATC_PWRCTL_CFG),
-			 readl(atcphy->pwrctl + ATC_PWRCTL_STATUS),
-			 readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS));
-	}
 
 	if (cut) {
 		/* as the sleep_keep_hcd restore, with the core held in reset since the entry */
@@ -3243,6 +3245,8 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 		if (ret) {
 			dev_warn(atcphy->dev, "keep2: fallback: the PIPE didn't park after the cut: %d\n", ret);
 			atcphy->mode = mode;
+			if (bits & ATC_KEEP2_C)
+				writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
 			return ret;
 		}
 		if (mode != APPLE_ATCPHY_MODE_OFF) {
@@ -3253,9 +3257,21 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 				dev_warn(atcphy->dev, "keep2: fallback: mode %d not restored after the cut: %d\n",
 					 mode, ret);
 				atcphy->mode = mode;
+				if (bits & ATC_KEEP2_C)
+					writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
 				return ret;
 			}
 		}
+	}
+
+	if (bits & ATC_KEEP2_C) {
+		usleep_range(1000, 1200);
+		writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+		atcphy_keep2_d0_request(atcphy);
+		dev_info(atcphy->dev, "keep2: C: PHY back inside the +0x18 window, D0 asked (cfg %#x status %#x events %#x)\n",
+			 readl(atcphy->pwrctl + ATC_PWRCTL_CFG),
+			 readl(atcphy->pwrctl + ATC_PWRCTL_STATUS),
+			 readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS));
 	}
 
 	clear32(ph + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);

@@ -3514,10 +3514,39 @@ static void atcphy_complete(struct device *dev)
 	atcphy->drd5 = NULL;
 }
 
+/*
+ * Bench probe (11-28, macOS W-g): macOS's pwrctl keeps CFG 0x131 / STATUS 0x101133 across the cut, ours reads
+ * reset values at resume_early. Read it at the last point before the sleep and the first after it.
+ */
+static void atcphy_pwrctl_probe(struct device *dev, const char *when)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	if (!atcphy->pwrctl || !keep2_c)
+		return;
+	dev_info(dev, "keep2: pwrctl at %s: cfg %#x status %#x events %#x enable %#x +0x18 %#x +0x1c %#x\n", when,
+		 readl(atcphy->pwrctl + ATC_PWRCTL_CFG), readl(atcphy->pwrctl + ATC_PWRCTL_STATUS),
+		 readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS), readl(atcphy->pwrctl + ATC_PWRCTL_ENABLE),
+		 readl(atcphy->pwrctl + ATC_PWRCTL_RESTORE), readl(atcphy->pwrctl + 0x1c));
+}
+
+static int atcphy_suspend_noirq(struct device *dev)
+{
+	atcphy_pwrctl_probe(dev, "suspend_noirq");
+	return 0;
+}
+
+static int atcphy_resume_noirq(struct device *dev)
+{
+	atcphy_pwrctl_probe(dev, "resume_noirq");
+	return 0;
+}
+
 static const struct dev_pm_ops atcphy_pm_ops = {
 	.prepare = atcphy_prepare,
 	.complete = atcphy_complete,
 	LATE_SYSTEM_SLEEP_PM_OPS(atcphy_suspend_late, atcphy_resume_early)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(atcphy_suspend_noirq, atcphy_resume_noirq)
 };
 
 static struct platform_driver atcphy_driver = {

@@ -536,7 +536,7 @@ enum atcphy_lane_mode {
 #define ATC_PWRCTL_EVENTS		0x08
 #define ATC_PWRCTL_ENABLE		0x10
 #define ATC_PWRCTL_CLEAR		0x14
-/* macOS W-c (a device on the port): 1 for ~3.8 ms at the wake, before D0; not with an empty port */
+/* macOS W-c/W-d (a device on the port): 1 for ~2.7 ms after D3 at the entry and ~4 ms before D0 at the wake */
 #define ATC_PWRCTL_RESTORE		0x18
 #define ATC_PWRCTL_EVENT_D0_ON		BIT(0)
 #define ATC_PWRCTL_EVENT_VDD_OFF	BIT(1)
@@ -3145,6 +3145,12 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 		if (!ret) {
 			writel(ATC_PWRCTL_EVENT_VDD_OFF, atcphy->pwrctl + ATC_PWRCTL_CLEAR);
 			writel(ATC_PWRCTL_EVENT_WAKE, atcphy->pwrctl + ATC_PWRCTL_ENABLE);
+			/* arm C: macOS W-d pulses +0x18 right after ENABLE 0xc too (2.7 ms), then AON_GEN 0 */
+			if (bits & ATC_KEEP2_C) {
+				writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+				usleep_range(2700, 3000);
+				writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+			}
 			ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_STATUS, status,
 						 status & ATC_PWRCTL_STATUS_SLEEP, 100,
 						 ATC_PWRCTL_TIMEOUT_US);

@@ -556,6 +556,11 @@ static bool keep2_c;
 module_param(keep2_c, bool, 0644);
 MODULE_PARM_DESC(keep2_c, "bench: with dwc3_apple.keep2=2, run arm C (macOS's wake order with the pwrctl restore pulse)");
 
+/* bench keep2 arm C (a): at the wake only the PHY core's power-up inside +0x18, as macOS; no PIPE or mode restore */
+static bool keep2_c_phy;
+module_param(keep2_c_phy, bool, 0644);
+MODULE_PARM_DESC(keep2_c_phy, "bench: with keep2_c, the wake powers the PHY core up only (no PIPE park, no mode set), as macOS");
+
 enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
 	ATCPHY_GENERATION_T8122,
@@ -3234,7 +3239,18 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 	if (bits & ATC_KEEP2_C)
 		writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
 
-	if (cut) {
+	if (cut && (bits & ATC_KEEP2_C) && keep2_c_phy) {
+		/* macOS W-c/W-d/W-e: POWER_CTRL up only, no tunables, no PIPE mux/lock, no mode set */
+		atcphy->keep2_skip_usb2_on = true;
+		ret = atcphy_power_on(atcphy);
+		atcphy->keep2_skip_usb2_on = false;
+		dev_info(atcphy->dev, "keep2: C(a): PHY core powered up only, mode %d kept, PIPE untouched (%d)\n",
+			 mode, ret);
+		if (ret) {
+			writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+			return ret;
+		}
+	} else if (cut) {
 		/* as the sleep_keep_hcd restore, with the core held in reset since the entry */
 		atc_tunnel_restore(atcphy);
 		ret = atcphy_power_off(atcphy);

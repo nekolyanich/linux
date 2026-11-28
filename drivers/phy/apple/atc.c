@@ -536,6 +536,8 @@ enum atcphy_lane_mode {
 #define ATC_PWRCTL_EVENTS		0x08
 #define ATC_PWRCTL_ENABLE		0x10
 #define ATC_PWRCTL_CLEAR		0x14
+/* macOS W-c (a device on the port): 1 for ~3.8 ms at the wake, before D0; not with an empty port */
+#define ATC_PWRCTL_RESTORE		0x18
 #define ATC_PWRCTL_EVENT_D0_ON		BIT(0)
 #define ATC_PWRCTL_EVENT_VDD_OFF	BIT(1)
 #define ATC_PWRCTL_EVENT_WAKE		GENMASK(3, 2)
@@ -545,6 +547,7 @@ enum atcphy_lane_mode {
 #define ATC_USB2_KEEP2			0x6b320000
 #define ATC_KEEP2_A			BIT(0)
 #define ATC_KEEP2_B			BIT(1)
+#define ATC_KEEP2_C			BIT(2)
 
 static bool s2r_assume_cut;
 
@@ -2421,17 +2424,19 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
-		if ((submode & ~(ATC_KEEP2_A | ATC_KEEP2_B)) == ATC_USB2_KEEP2) {
+		if ((submode & ~(ATC_KEEP2_A | ATC_KEEP2_B | ATC_KEEP2_C)) == ATC_USB2_KEEP2) {
 			/* bench keep2: dwc3-apple's arms for this sleep (see atcphy_keep2_enter) */
 			if (!s2r_assume_cut || !atcphy->hw->restore_after_pd_off || !atcphy->res.pipehandler)
 				return -EOPNOTSUPP;
+			if (submode & ATC_KEEP2_C)
+				submode |= ATC_KEEP2_B;
 			if ((submode & ATC_KEEP2_B) && !atcphy->pwrctl) {
 				atcphy->pwrctl = ioremap_np(atcphy->res.pipehandler->start -
 							    ATC_PWRCTL_FROM_PIPEHANDLER, 0x20);
 				if (!atcphy->pwrctl)
 					return -ENOMEM;
 			}
-			atcphy->keep2_req = submode & (ATC_KEEP2_A | ATC_KEEP2_B);
+			atcphy->keep2_req = submode & (ATC_KEEP2_A | ATC_KEEP2_B | ATC_KEEP2_C);
 			return 0;
 		}
 		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
@@ -3150,7 +3155,7 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 	set32(u + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 	clear32(u + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
 	dev_info(atcphy->dev, "keep2: entry, arm %s: %s, core in reset, USB2 PHY suspended (ctl %#x misctune %#x)\n",
-		 bits & ATC_KEEP2_B ? "B" : "A",
+		 bits & ATC_KEEP2_C ? "C" : bits & ATC_KEEP2_B ? "B" : "A",
 		 bits & ATC_KEEP2_B ? "D3 (pwrctl cfg, events, status below)" : "no D3",
 		 readl(u + USB2PHY_CTL), readl(u + USB2PHY_MISCTUNE));
 	if (bits & ATC_KEEP2_B)
@@ -3182,7 +3187,8 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 		cfg = readl(atcphy->pwrctl + ATC_PWRCTL_CFG);
 		status = readl(atcphy->pwrctl + ATC_PWRCTL_STATUS);
 		events = readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS);
-		atcphy_keep2_d0_request(atcphy);
+		if (!(bits & ATC_KEEP2_C))
+			atcphy_keep2_d0_request(atcphy);
 		if (!cfg && !status && !events) {
 			dev_info(atcphy->dev, "keep2: fallback: the power control lost its state\n");
 			return -ENODATA;
@@ -3197,6 +3203,21 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 	/* macOS: CTL 0x4, MISCTUNE 0x8c0813; no USBCTL or SIG store */
 	set32(u + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
 	clear32(u + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+
+	/*
+	 * Arm C, macOS's order (W-c, a device on the port): RESTORE 1 for ~3.8 ms right after the
+	 * USB2 PHY, then ENABLE 0 and D0, then the core's reset released, then CLEAR 0xd before xHCI.
+	 */
+	if (bits & ATC_KEEP2_C) {
+		writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+		usleep_range(3800, 4200);
+		writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
+		atcphy_keep2_d0_request(atcphy);
+		dev_info(atcphy->dev, "keep2: C: restore pulse done, D0 asked (cfg %#x status %#x events %#x)\n",
+			 readl(atcphy->pwrctl + ATC_PWRCTL_CFG),
+			 readl(atcphy->pwrctl + ATC_PWRCTL_STATUS),
+			 readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS));
+	}
 
 	if (cut) {
 		/* as the sleep_keep_hcd restore, with the core held in reset since the entry */
@@ -3231,7 +3252,12 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 	if (bits & ATC_KEEP2_B) {
 		ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_EVENTS, events,
 					 events & ATC_PWRCTL_EVENT_D0_ON, 100, ATC_PWRCTL_TIMEOUT_US);
-		atcphy->keep2_clear = true;
+		if (bits & ATC_KEEP2_C) {
+			writel(0xd, atcphy->pwrctl + ATC_PWRCTL_CLEAR);
+			atcphy->keep2_clear = false;
+		} else {
+			atcphy->keep2_clear = true;
+		}
 		if (ret) {
 			status = readl(atcphy->pwrctl + ATC_PWRCTL_STATUS);
 			if (status & ATC_PWRCTL_STATUS_SLEEP) {
@@ -3246,7 +3272,7 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 		}
 	}
 	dev_info(atcphy->dev, "keep2: wake, arm %s: %s, USB2 PHY given back, PHY %s, core out of reset\n",
-		 bits & ATC_KEEP2_B ? "B" : "A",
+		 bits & ATC_KEEP2_C ? "C" : bits & ATC_KEEP2_B ? "B" : "A",
 		 bits & ATC_KEEP2_B ? "D0 (pwrctl before: cfg, status, events below)" : "no D0",
 		 cut ? "restored after the cut" : "as it was (no real wake)");
 	if (bits & ATC_KEEP2_B)

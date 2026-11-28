@@ -728,6 +728,7 @@ struct apple_atcphy {
 	u8 keep2_slept;
 	bool keep2_skip_usb2_on;
 	bool keep2_clear;
+	bool keep2_aon;
 	bool keep2_faulted;
 	void __iomem *pwrctl;
 
@@ -3441,12 +3442,46 @@ restore:
 	return 0;
 }
 
+static int atcphy_aon_index(struct apple_atcphy *atcphy)
+{
+	return ((atcphy->res.pipehandler->start >> 32) - 7) / 4;
+}
+
+/*
+ * keep2 arm C: the usb_aon keep has to be known before sleep-seq's pd385 rows, which run before
+ * any suspend_late (11-28 NixOS: "atc2_usb_aon off" ran at 132.983, keep2's entry at 133.028, and
+ * the power control and the dwc3 core came back at reset values). Ask at .prepare for a port in a
+ * USB mode; resume_early or complete gives it back.
+ */
+static int atcphy_prepare(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	guard(mutex)(&atcphy->lock);
+	atcphy->keep2_aon = false;
+	if (!keep2_c || !s2r_assume_cut || !atcphy->res.pipehandler ||
+	    pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+	if (atcphy->mode != APPLE_ATCPHY_MODE_USB2 && atcphy->mode != APPLE_ATCPHY_MODE_USB3 &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP)
+		return 0;
+	apple_sleep_usb_aon_keep(atcphy_aon_index(atcphy), true);
+	atcphy->keep2_aon = true;
+	dev_info(dev, "keep2: C: usb_aon %d kept from prepare (mode %d)\n", atcphy_aon_index(atcphy),
+		 atcphy->mode);
+	return 0;
+}
+
 /* After every device resumed (the xHCI restored): macOS's last drd5 store, +0x14 = 0xd */
 static void atcphy_complete(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->keep2_aon) {
+		atcphy->keep2_aon = false;
+		apple_sleep_usb_aon_keep(atcphy_aon_index(atcphy), false);
+	}
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_regdump(atcphy, "complete");
 	if (atcphy->keep2_clear) {
@@ -3464,6 +3499,7 @@ static void atcphy_complete(struct device *dev)
 }
 
 static const struct dev_pm_ops atcphy_pm_ops = {
+	.prepare = atcphy_prepare,
 	.complete = atcphy_complete,
 	LATE_SYSTEM_SLEEP_PM_OPS(atcphy_suspend_late, atcphy_resume_early)
 };

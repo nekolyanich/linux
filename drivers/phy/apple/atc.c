@@ -557,6 +557,9 @@ module_param(keep2_c, bool, 0644);
 MODULE_PARM_DESC(keep2_c, "bench: with dwc3_apple.keep2=2, run arm C (macOS's wake order with the pwrctl restore pulse)");
 
 /* bench keep2 arm C (a): at the wake only the PHY core's power-up inside +0x18, as macOS; no PIPE or mode restore */
+static bool keep2_c_mac;
+module_param(keep2_c_mac, bool, 0644);
+MODULE_PARM_DESC(keep2_c_mac, "bench: with keep2_c, the entry powers the PHY core down with macOS's own writes inside the +0x18 window (W-d/e/g)");
 static bool keep2_c_phy;
 module_param(keep2_c_phy, bool, 0644);
 MODULE_PARM_DESC(keep2_c_phy, "bench: with keep2_c, the wake powers the PHY core up only (no PIPE park, no mode set), as macOS");
@@ -3131,6 +3134,42 @@ static void atcphy_keep2_d0_request(struct apple_atcphy *atcphy)
 	       atcphy->pwrctl + ATC_PWRCTL_CFG);
 }
 
+static void atcphy_pwrctl_probe(struct device *dev, const char *when);
+
+/*
+ * macOS 13's PHY core power-down inside the +0x18 window at the entry, write for write, the same
+ * in W-d (USB2), W-e (USB3) and W-g (tanabota m2pro-73-usb-keep2-wake-table.md 11-29).
+ */
+static const struct { u32 off, val; } atcphy_keep2_mac_off[] = {
+	{ ATCPHY_MISC, 0x7 },
+	{ ACIOPHY_CFG0, 0x11833fff }, { ACIOPHY_CFG0, 0x11833ffe }, { ACIOPHY_CFG0, 0x11833ffa },
+	{ ACIOPHY_SLEEP_CTRL, 0x15570fff }, { ACIOPHY_SLEEP_CTRL, 0x15570ffd },
+	{ ACIOPHY_SLEEP_CTRL, 0x15570ffc }, { ACIOPHY_SLEEP_CTRL, 0x15550fdc },
+	{ ACIOPHY_SLEEP_CTRL, 0x15550fcc },
+	{ ACIOPHY_CFG0, 0x1183fffa }, { ACIOPHY_CFG0, 0x1183ff7a }, { ACIOPHY_CFG0, 0x1183ff3a },
+	{ ACIOPHY_CFG0, 0x1083f73a }, { ACIOPHY_CFG0, 0x1083f33a },
+	{ ATCPHY_POWER_CTRL, 0xb }, { ATCPHY_POWER_CTRL, 0xf }, { ATCPHY_POWER_CTRL, 0x7 },
+	{ ATCPHY_POWER_CTRL, 0x5 },
+};
+
+static void atcphy_keep2_mac_power_off(struct apple_atcphy *atcphy)
+{
+	void __iomem *c = atcphy->regs.core;
+	int i;
+
+	dev_info(atcphy->dev, "keep2: C mac: before misc %#x cfg0 %#x sleep %#x power %#x\n",
+		 readl(c + ATCPHY_MISC), readl(c + ACIOPHY_CFG0), readl(c + ACIOPHY_SLEEP_CTRL),
+		 readl(c + ATCPHY_POWER_CTRL));
+	for (i = 0; i < ARRAY_SIZE(atcphy_keep2_mac_off); i++) {
+		writel(atcphy_keep2_mac_off[i].val, c + atcphy_keep2_mac_off[i].off);
+		udelay(4);
+	}
+	/* macOS: POWER_CTRL 0x4 1.27 ms after 0x5, +0x18 0 1.3 ms later */
+	usleep_range(1270, 1400);
+	writel(0x4, c + ATCPHY_POWER_CTRL);
+	usleep_range(1300, 1400);
+}
+
 static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 {
 	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
@@ -3159,11 +3198,18 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 				int pret;
 
 				writel(1, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
-				pret = atcphy_power_off(atcphy);
-				usleep_range(1000, 1200);
+				if (keep2_c_mac) {
+					atcphy_keep2_mac_power_off(atcphy);
+					pret = 0;
+				} else {
+					pret = atcphy_power_off(atcphy);
+					usleep_range(1000, 1200);
+				}
+				atcphy_pwrctl_probe(atcphy->dev, "entry window, before close");
 				writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
-				dev_info(atcphy->dev, "keep2: C: PHY core powered down inside the +0x18 window (%d)\n",
-					 pret);
+				atcphy_pwrctl_probe(atcphy->dev, "entry window closed");
+				dev_info(atcphy->dev, "keep2: C: PHY core powered down inside the +0x18 window (%s, %d)\n",
+					 keep2_c_mac ? "macOS writes" : "atcphy_power_off", pret);
 			}
 			ret = readl_poll_timeout(atcphy->pwrctl + ATC_PWRCTL_STATUS, status,
 						 status & ATC_PWRCTL_STATUS_SLEEP, 100,
@@ -3199,8 +3245,6 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
  * unpowered, -ENODEV). CLEAR 0xd at complete, after the xHCI restore, as macOS. A non-zero
  * return other than -ENODEV falls back to the sleep_keep_hcd restore.
  */
-static void atcphy_pwrctl_probe(struct device *dev, const char *when);
-
 static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 {
 	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;

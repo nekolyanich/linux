@@ -3313,7 +3313,6 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 	if (bits & ATC_KEEP2_B)
 		dev_info(atcphy->dev, "keep2: D3: cfg %#x -> %#x, events %#x, status %#x\n", cfg,
 			 readl(atcphy->pwrctl + ATC_PWRCTL_CFG), events, status);
-	atcphy_keep2_d_lower(atcphy);
 	return 0;
 }
 
@@ -3605,6 +3604,8 @@ static int atcphy_aon_index(struct apple_atcphy *atcphy)
  * the power control and the dwc3 core came back at reset values). Ask at .prepare for a port in a
  * USB mode; resume_early or complete gives it back.
  */
+static void atcphy_keep2_d_link(struct apple_atcphy *atcphy, bool on);
+
 static int atcphy_prepare(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
@@ -3621,6 +3622,8 @@ static int atcphy_prepare(struct device *dev)
 	atcphy->keep2_aon = true;
 	dev_info(dev, "keep2: C: usb_aon %d kept from prepare (mode %d)\n", atcphy_aon_index(atcphy),
 		 atcphy->mode);
+	if (atcphy_keep2_d_mine(atcphy))
+		atcphy_keep2_d_link(atcphy, true);
 	return 0;
 }
 
@@ -3633,6 +3636,8 @@ static void atcphy_complete(struct device *dev)
 	if (atcphy->keep2_aon) {
 		atcphy->keep2_aon = false;
 		apple_sleep_usb_aon_keep(atcphy_aon_index(atcphy), false);
+		if (atcphy_keep2_d_mine(atcphy))
+			atcphy_keep2_d_link(atcphy, false);
 	}
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_regdump(atcphy, "complete");
@@ -3712,16 +3717,58 @@ static void atcphy_ps_probe(struct device *dev, const char *when, bool clear_aon
 		iounmap(aon);
 }
 
+/*
+ * Arm D: the dwc3_2 DARTs sit in atc2_usb and save/restore their registers in noirq. Make them
+ * consumers of this PHY for the sleep, so they suspend before atc2_usb is lowered here and resume
+ * after it is raised (the first arm D lowered it at suspend_late: the DART save read a gated page,
+ * 11-29 14:41, no wake).
+ */
+static const char * const keep2_d_darts[] = { "f02f00000.iommu", "f02f80000.iommu" };
+static struct device_link *keep2_d_links[ARRAY_SIZE(keep2_d_darts)];
+
+static void atcphy_keep2_d_link(struct apple_atcphy *atcphy, bool on)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(keep2_d_darts); i++) {
+		struct device *dart;
+
+		if (!on) {
+			if (keep2_d_links[i])
+				device_link_del(keep2_d_links[i]);
+			keep2_d_links[i] = NULL;
+			continue;
+		}
+		dart = bus_find_device_by_name(&platform_bus_type, NULL, keep2_d_darts[i]);
+		if (!dart) {
+			dev_warn(atcphy->dev, "keep2: D: %s not found\n", keep2_d_darts[i]);
+			continue;
+		}
+		keep2_d_links[i] = device_link_add(dart, atcphy->dev, DL_FLAG_STATELESS);
+		dev_info(atcphy->dev, "keep2: D: %s ordered after the PHY for the sleep (%s)\n",
+			 keep2_d_darts[i], keep2_d_links[i] ? "linked" : "link failed");
+		put_device(dart);
+	}
+}
+
 static int atcphy_suspend_noirq(struct device *dev)
 {
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
 	atcphy_pwrctl_probe(dev, "suspend_noirq");
 	atcphy_ps_probe(dev, "suspend_noirq", true);
+	if (atcphy->keep2_aon)
+		atcphy_keep2_d_lower(atcphy);
 	return 0;
 }
 
 static int atcphy_resume_noirq(struct device *dev)
 {
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
 	atcphy_ps_probe(dev, "resume_noirq", false);
+	if (atcphy->keep2_aon)
+		atcphy_keep2_d_raise(atcphy);
 	atcphy_pwrctl_probe(dev, "resume_noirq");
 	return 0;
 }

@@ -3137,6 +3137,86 @@ static void atcphy_keep2_d0_request(struct apple_atcphy *atcphy)
 static void atcphy_pwrctl_probe(struct device *dev, const char *when);
 
 /*
+ * Arm D (bench, j416s die 0, atc2 only): macOS lowers atc2_usb itself at the keep2 entry (W-d
+ * 218624.368 pmgr[1]+0xd8 0x03f0, right after USB2 CTL 0) and raises it at the wake before the
+ * +0x18 window (0x0, 0xf, 0x1000000f). Linux leaves it on under a gated atc2_common
+ * (tanabota m2pro-73-usb-keep2-wake-table.md 11-29 13:23).
+ */
+static bool keep2_d;
+module_param(keep2_d, bool, 0644);
+MODULE_PARM_DESC(keep2_d, "bench: with keep2_c, lower atc2_usb at the keep2 entry and raise it at the wake, as macOS");
+
+#define KEEP2_D_PS_USB		0x29e2800d8ULL
+#define KEEP2_D_ACTUAL(v)	(((v) >> 4) & 0xf)
+
+static bool atcphy_keep2_d_mine(struct apple_atcphy *atcphy)
+{
+	return keep2_d && keep2_c && !strncmp(dev_name(atcphy->dev), "f03000000.", 10);
+}
+
+/* true when atc2_usb is up (or arm D is not in play): pwrctl and the PHY may be read */
+static bool atcphy_keep2_d_up(struct apple_atcphy *atcphy)
+{
+	void __iomem *ps;
+	u32 v;
+
+	if (!atcphy_keep2_d_mine(atcphy))
+		return true;
+	ps = ioremap_np(KEEP2_D_PS_USB, 4);
+	if (!ps)
+		return false;
+	v = readl(ps);
+	iounmap(ps);
+	return KEEP2_D_ACTUAL(v) == 0xf;
+}
+
+static void atcphy_keep2_d_lower(struct apple_atcphy *atcphy)
+{
+	void __iomem *ps;
+	u32 v, cur;
+	int ret;
+
+	if (!atcphy_keep2_d_mine(atcphy))
+		return;
+	ps = ioremap_np(KEEP2_D_PS_USB, 4);
+	if (!ps)
+		return;
+	v = readl(ps);
+	/* macOS writes 0x03f0: target 0, AUTO off, the history bits written to clear them */
+	writel((v & ~(GENMASK(3, 0) | BIT(11) | BIT(28) | BIT(31))) | BIT(8) | BIT(9), ps);
+	ret = readl_poll_timeout_atomic(ps, cur, KEEP2_D_ACTUAL(cur) == 0, 1, 1000);
+	dev_info(atcphy->dev, "keep2: D: atc2_usb lowered at the entry: %#x -> %#x (%d)\n", v, cur, ret);
+	iounmap(ps);
+}
+
+static void atcphy_keep2_d_raise(struct apple_atcphy *atcphy)
+{
+	void __iomem *ps;
+	u32 v, cur;
+	int ret = 0;
+
+	if (!atcphy_keep2_d_mine(atcphy))
+		return;
+	ps = ioremap_np(KEEP2_D_PS_USB, 4);
+	if (!ps)
+		return;
+	v = readl(ps);
+	cur = v;
+	if (KEEP2_D_ACTUAL(v) != 0xf || !(v & BIT(28))) {
+		u32 base = v & ~(GENMASK(3, 0) | BIT(8) | BIT(9) | BIT(11) | BIT(28) | BIT(31));
+
+		/* macOS: 0x0, 0xf, 0x1000000f */
+		writel(base, ps);
+		writel(base | 0xf, ps);
+		ret = readl_poll_timeout_atomic(ps, cur, KEEP2_D_ACTUAL(cur) == 0xf, 1, 1000);
+		writel(base | 0xf | BIT(28), ps);
+		cur = readl(ps);
+	}
+	dev_info(atcphy->dev, "keep2: D: atc2_usb at the wake: %#x -> %#x (%d)\n", v, cur, ret);
+	iounmap(ps);
+}
+
+/*
  * macOS 13's PHY core power-down inside the +0x18 window at the entry, write for write, the same
  * in W-d (USB2), W-e (USB3) and W-g (tanabota m2pro-73-usb-keep2-wake-table.md 11-29).
  */
@@ -3233,6 +3313,7 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 	if (bits & ATC_KEEP2_B)
 		dev_info(atcphy->dev, "keep2: D3: cfg %#x -> %#x, events %#x, status %#x\n", cfg,
 			 readl(atcphy->pwrctl + ATC_PWRCTL_CFG), events, status);
+	atcphy_keep2_d_lower(atcphy);
 	return 0;
 }
 
@@ -3254,6 +3335,7 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
+	atcphy_keep2_d_raise(atcphy);
 	atcphy_regdump(atcphy, "keep2 wake");
 	if (bits & ATC_KEEP2_B) {
 		cfg = readl(atcphy->pwrctl + ATC_PWRCTL_CFG);
@@ -3578,6 +3660,10 @@ static void atcphy_pwrctl_probe(struct device *dev, const char *when)
 
 	if (!atcphy->pwrctl || !keep2_c)
 		return;
+	if (!atcphy_keep2_d_up(atcphy)) {
+		dev_info(dev, "keep2: pwrctl at %s: skipped, atc2_usb is down (arm D)\n", when);
+		return;
+	}
 	dev_info(dev, "keep2: pwrctl at %s: cfg %#x status %#x events %#x enable %#x +0x18 %#x +0x1c %#x\n", when,
 		 readl(atcphy->pwrctl + ATC_PWRCTL_CFG), readl(atcphy->pwrctl + ATC_PWRCTL_STATUS),
 		 readl(atcphy->pwrctl + ATC_PWRCTL_EVENTS), readl(atcphy->pwrctl + ATC_PWRCTL_ENABLE),

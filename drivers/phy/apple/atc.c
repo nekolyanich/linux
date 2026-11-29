@@ -3584,14 +3584,58 @@ static void atcphy_pwrctl_probe(struct device *dev, const char *when)
 		 readl(atcphy->pwrctl + ATC_PWRCTL_RESTORE), readl(atcphy->pwrctl + 0x1c));
 }
 
+/*
+ * bench (j416s die 0, atc2 only): the raw PMGR words of atc2_usb_aon, atc2_usb and atc2_common
+ * with their history bits (8 WAS_PWRGATED, 9 WAS_CLKGATED). suspend_noirq clears usb_aon's history
+ * (writing the bits clears them; macOS does not do this), so resume_noirq shows whether usb_aon was
+ * power-gated across the cut (tanabota m2pro-73-usb-keep2-wake-table.md 11-29).
+ */
+static bool keep2_ps_probe;
+module_param(keep2_ps_probe, bool, 0644);
+MODULE_PARM_DESC(keep2_ps_probe, "bench: log atc2's PS words around the cut, clearing usb_aon's history first");
+
+#define KEEP2_PS_AON	0x29e2800a0ULL
+#define KEEP2_PS_USB	0x29e2800d8ULL
+#define KEEP2_PS_COMMON	0x28e080238ULL
+
+static void atcphy_ps_probe(struct device *dev, const char *when, bool clear_aon)
+{
+	void __iomem *aon, *usb, *com;
+
+	if (!keep2_ps_probe || !keep2_c || strncmp(dev_name(dev), "f03000000.", 10))
+		return;
+	aon = ioremap_np(KEEP2_PS_AON, 4);
+	usb = ioremap_np(KEEP2_PS_USB, 4);
+	com = ioremap_np(KEEP2_PS_COMMON, 4);
+	if (aon && usb && com) {
+		dev_info(dev, "keep2: PS at %s: usb_aon %#x usb %#x common %#x\n", when,
+			 readl(aon), readl(usb), readl(com));
+		if (clear_aon) {
+			u32 v = readl(aon);
+
+			/* the same target, AUTO kept; only the history bits written to clear them */
+			writel((v & ~(BIT(11) | BIT(31))) | BIT(8) | BIT(9), aon);
+			dev_info(dev, "keep2: PS usb_aon history cleared: %#x -> %#x\n", v, readl(aon));
+		}
+	}
+	if (com)
+		iounmap(com);
+	if (usb)
+		iounmap(usb);
+	if (aon)
+		iounmap(aon);
+}
+
 static int atcphy_suspend_noirq(struct device *dev)
 {
 	atcphy_pwrctl_probe(dev, "suspend_noirq");
+	atcphy_ps_probe(dev, "suspend_noirq", true);
 	return 0;
 }
 
 static int atcphy_resume_noirq(struct device *dev)
 {
+	atcphy_ps_probe(dev, "resume_noirq", false);
 	atcphy_pwrctl_probe(dev, "resume_noirq");
 	return 0;
 }

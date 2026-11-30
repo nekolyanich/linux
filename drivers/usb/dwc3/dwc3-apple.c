@@ -651,8 +651,8 @@ static int dwc3_apple_keep2_resume(struct dwc3_apple *appledwc, unsigned int bit
 {
 	struct dwc3 *dwc = &appledwc->dwc;
 	int held, ret;
-	bool kept;
-	u32 guid;
+	bool kept, restored;
+	u32 guid, gctl;
 
 	held = reset_control_status(appledwc->reset);
 	if (held < 0) {
@@ -671,20 +671,32 @@ static int dwc3_apple_keep2_resume(struct dwc3_apple *appledwc, unsigned int bit
 		return 1;
 	}
 
+	/*
+	 * Read before any write. With pwrctl kept across the cut (pmVC bit 0, Tanabota 11-30), the D3 -> D0 exit
+	 * restores the globals by itself: macOS's W-g reads GCTL 0x691006 after its D0 with GUID back at its reset
+	 * value 0x12345678, and macOS writes no globals before its CRS. So GCTL as saved means kept; GUID does not
+	 * tell (the hibernation restore leaves it out), and rewriting the globals (PRTCAP among them) may disturb
+	 * the restore.
+	 */
+	gctl = dwc3_readl(dwc, DWC3_GCTL);
 	guid = dwc3_readl(dwc, DWC3_GUID);
-	kept = guid == DWC3_APPLE_KEEP2_GUID;
-	if (kept)
+	restored = (bits & 2) && gctl == appledwc->keep2_regs[4];
+	kept = guid == DWC3_APPLE_KEEP2_GUID || restored;
+	if (guid == DWC3_APPLE_KEEP2_GUID)
 		dwc3_writel(dwc, DWC3_GUID, LINUX_VERSION_CODE);
-	else
+	else if (!restored)
 		dwc3_apple_keep2_restore(appledwc);
-	dwc3_enable_susphy(dwc, true);
+	if (!restored)
+		dwc3_enable_susphy(dwc, true);
 	/* A PHY restored after the cut parked the PIPE: route it to USB3 before xHCI starts (no-op if up). */
 	ret = phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_HOST);
 	if (ret)
 		dev_warn(appledwc->dev, "keep2: USB3 PHY setup failed after the sleep, USB2 only: %d\n", ret);
-	dev_info(appledwc->dev, "keep2: wake, arm %s: core %s (GUID %#x, GCTL %#x), no soft reset, xHCI restores its state\n",
-		 bits & 2 ? "B" : "A", kept ? "kept its registers" : "lost them: globals written back",
-		 guid, dwc3_readl(dwc, DWC3_GCTL));
+	dev_info(appledwc->dev, "keep2: wake, arm %s: core %s (GUID %#x, GCTL %#x read first, %#x now), no soft reset, xHCI restores its state\n",
+		 bits & 2 ? "B" : "A",
+		 restored ? "restored by the D0 exit (GCTL as saved): no global writes, as macOS" :
+		 kept ? "kept its registers" : "lost them: globals written back",
+		 guid, gctl, dwc3_readl(dwc, DWC3_GCTL));
 	return 0;
 }
 

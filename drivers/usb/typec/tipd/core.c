@@ -1007,9 +1007,33 @@ static bool s2r_ssps = true;
 module_param(s2r_ssps, bool, 0444);
 MODULE_PARM_DESC(s2r_ssps, "Around a suspend to RAM: SSPS 3 before, SSPS 0 and a port resync after (cd321x)");
 
+/*
+ * Bench (Tanabota task 157, notes/sleep/m2pro-73-usb-cut-diff.md): with a USB2 stick kept on atc2, macOS sends
+ * atc2's controller (hpm2, i2c 0x3b) USBw with DATA1 0x09 at the entry, 0.8-1.1 ms after it lowers atc2_usb
+ * (W-d/g/h3, 3 of 3; not with a USB3 stick, 0 of 1, nor an empty port, 0 of 2), and USBw 0x80 then 0x00 at the
+ * wake. Ours goes out from tipd's suspend, about 2 ms BEFORE atc2's PHY stop: I2C in noirq is not safe.
+ */
+static bool s2r_usbw;
+module_param(s2r_usbw, bool, 0644);
+MODULE_PARM_DESC(s2r_usbw, "bench: with s2r_ssps, on the 0x3b controller with a plug: USBw 0x09 after SSPS 3; at the wake SSPS 0, USBw 0x80, USBw 0x00 and no replug (macOS W-d/g/h3)");
+
+static int cd321x_s2r_usbw(struct tps6598x *tps, u8 data)
+{
+	u8 res = 0xff;
+	u32 cmd = 0, status = 0;
+	int ret;
+
+	ret = tps6598x_exec_cmd(tps, "USBw", sizeof(data), &data, sizeof(res), &res);
+	tps6598x_read32(tps, TPS_REG_CMD1, &cmd);
+	tps6598x_read32(tps, TPS_REG_STATUS, &status);
+	dev_info(tps->dev, "s2r: USBw %#x: %d, DATA1[0] %#x, CMD1 %#x, status %#x\n", data, ret, res, cmd, status);
+	return ret;
+}
+
 static void cd321x_s2r_enter(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u32 status = 0;
 	int ret;
 
 	cancel_delayed_work_sync(&cd321x->update_work);
@@ -1021,6 +1045,11 @@ static void cd321x_s2r_enter(struct tps6598x *tps)
 		dev_warn(tps->dev, "s2r: SSPS 3 failed: %d\n", ret);
 	else
 		dev_info(tps->dev, "s2r: system power state 3\n");
+
+	cd321x->s2r_usbw_sent = false;
+	if (s2r_usbw && to_i2c_client(tps->dev)->addr == 0x3b &&
+	    !tps6598x_read32(tps, TPS_REG_STATUS, &status) && (status & TPS_STATUS_PLUG_PRESENT))
+		cd321x->s2r_usbw_sent = !cd321x_s2r_usbw(tps, 0x09);
 }
 
 static void cd321x_s2r_leave(struct tps6598x *tps)
@@ -1040,6 +1069,16 @@ static void cd321x_s2r_leave(struct tps6598x *tps)
 	ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 	if (ret)
 		dev_warn(tps->dev, "s2r: SSPS 0 failed: %d\n", ret);
+	if (cd321x->s2r_usbw_sent) {
+		/* macOS's wake: USBw 0x80, then 0x00; the port stays as it is, no replug */
+		cd321x->s2r_usbw_sent = false;
+		cd321x_s2r_usbw(tps, 0x80);
+		cd321x_s2r_usbw(tps, 0x00);
+		dev_info(tps->dev, "s2r: back to S0 (%d), status %#x, data status %#x, events %#llx: kept, no replug (s2r_usbw)\n",
+			 ret, status, tps->data_status, event);
+		tps->status = status;
+		return;
+	}
 	if ((status & TPS_STATUS_PLUG_PRESENT) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD &&
 	    tps6598x_read_partner_identity(tps))

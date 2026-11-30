@@ -394,6 +394,8 @@ enum cd321x_port_power {
 struct cd321x {
 	struct tps6598x tps;
 	enum cd321x_port_power port_power;
+	/* bench s2r_usbw: USBw 0x09 went out at the entry, so the wake answers it and skips the replug */
+	bool s2r_usbw_sent;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;

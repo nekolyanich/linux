@@ -3422,8 +3422,22 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 		atcphy->keep2_skip_usb2_on = true;
 		ret = atcphy_power_on(atcphy);
 		atcphy->keep2_skip_usb2_on = false;
-		dev_info(atcphy->dev, "keep2: C(a): PHY core powered up only, mode %d kept, PIPE untouched (%d)\n",
-			 mode, ret);
+		if (!ret && mode != APPLE_ATCPHY_MODE_OFF) {
+			/*
+			 * macOS: tunables and lanes, then MISC 0x7 -> 0x5 right before PHY_RESET_N.
+			 * MISC bit 1 comes back set from the cut and holds the SS lanes off: the
+			 * port is RxDetect at the wake and the device is lost (bench 0 of 5 without
+			 * the clear, 6 of 6 with it, both orientations).
+			 */
+			atcphy_apply_tunables(atcphy, mode);
+			atcphy->hw->configure_post_tunable(atcphy, mode);
+			atcphy_configure_lanes(atcphy, mode);
+			core_set32(atcphy, ATCPHY_MISC, BIT(1));
+			core_clear32(atcphy, ATCPHY_MISC, BIT(1));
+			core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+		}
+		dev_info(atcphy->dev, "keep2: C(a): PHY up, lanes set, MISC %#x, mode %d kept, PIPE untouched (%d)\n",
+			 readl(atcphy->regs.core + ATCPHY_MISC), mode, ret);
 		if (ret) {
 			writel(0, atcphy->pwrctl + ATC_PWRCTL_RESTORE);
 			return ret;

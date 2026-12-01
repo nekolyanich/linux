@@ -47,6 +47,7 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
+#include <linux/soc/apple/dart.h>
 
 #define AUSPLL_FSM_CTRL 0x1014
 
@@ -3250,6 +3251,47 @@ static void atcphy_keep2_mac_power_off(struct apple_atcphy *atcphy)
 	usleep_range(1300, 1400);
 }
 
+#define KEEP2_D_NDARTS 2
+static const char * const keep2_d_darts[KEEP2_D_NDARTS] = { "f02f00000.iommu", "f02f80000.iommu" };
+static bool keep2_d_held[KEEP2_D_NDARTS];
+
+/*
+ * Arm D, the port's two dwc3 DARTs (bench 12-01 ka3-ka6, aurora d9b438c4ca41 for T8140; not
+ * checked against macOS: W-d didn't trace them): their own noirq restore is written while the
+ * power control still holds the port in D3 and the block drops it before D0 (every stream TCR
+ * 0x1, TTBR without VALID), so xHCI's CRS met "NO TTBR" and timed out. Held at the entry
+ * (saved, their own sleep callbacks skip), written back by the PHY once D0 is in.
+ */
+static void atcphy_keep2_d_dart(struct apple_atcphy *atcphy, bool hold, bool lost)
+{
+	int i, ret;
+
+	if (!atcphy_keep2_d_mine(atcphy))
+		return;
+	for (i = 0; i < KEEP2_D_NDARTS; i++) {
+		struct device *dart;
+
+		if (!hold && !keep2_d_held[i])
+			continue;
+		dart = bus_find_device_by_name(&platform_bus_type, NULL, keep2_d_darts[i]);
+		if (!dart) {
+			dev_warn(atcphy->dev, "keep2: D: %s not found\n", keep2_d_darts[i]);
+			continue;
+		}
+		if (hold) {
+			ret = apple_dart_sleep_hold(dart);
+			keep2_d_held[i] = !ret;
+			dev_info(atcphy->dev, "keep2: D: %s held for the sleep (%d)\n", keep2_d_darts[i], ret);
+		} else {
+			apple_dart_sleep_restore_lost(dart, lost);
+			keep2_d_held[i] = false;
+			dev_info(atcphy->dev, "keep2: D: %s %s after D0\n", keep2_d_darts[i],
+				 lost ? "written back" : "released");
+		}
+		put_device(dart);
+	}
+}
+
 static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 {
 	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
@@ -3261,6 +3303,8 @@ static int atcphy_keep2_enter(struct apple_atcphy *atcphy, u8 bits)
 		dev_info(atcphy->dev, "keep2: off: the core is in reset at the entry\n");
 		return -ENODEV;
 	}
+	if (bits & ATC_KEEP2_B)
+		atcphy_keep2_d_dart(atcphy, true, false);
 	atcphy_regdump(atcphy, "keep2 entry");
 	if (bits & ATC_KEEP2_B) {
 		cfg = readl(atcphy->pwrctl + ATC_PWRCTL_CFG);
@@ -3476,12 +3520,16 @@ static int __atcphy_suspend_late(struct device *dev)
 	if (s2r_assume_cut && atcphy->hw->restore_after_pd_off &&
 	    pm_suspend_target_state == PM_SUSPEND_MEM)
 		atcphy->pd_was_off = true;
-	if (atcphy->pd_was_off && atcphy->keep2_req &&
-	    !atcphy_keep2_enter(atcphy, atcphy->keep2_req)) {
-		atcphy->keep2_slept = atcphy->keep2_req;
-		/* its usb_aon (the power control's domain) stays on through the commit, as macOS */
-		if (atcphy->res.pipehandler)
-			apple_sleep_usb_aon_keep(((atcphy->res.pipehandler->start >> 32) - 7) / 4, true);
+	if (atcphy->pd_was_off && atcphy->keep2_req) {
+		if (!atcphy_keep2_enter(atcphy, atcphy->keep2_req)) {
+			atcphy->keep2_slept = atcphy->keep2_req;
+			/* its usb_aon (the power control's domain) stays on through the commit, as macOS */
+			if (atcphy->res.pipehandler)
+				apple_sleep_usb_aon_keep(((atcphy->res.pipehandler->start >> 32) - 7) / 4, true);
+		} else {
+			/* the entry as today: the DARTs' own sleep callbacks take them again */
+			atcphy_keep2_d_dart(atcphy, false, false);
+		}
 	}
 	atcphy->keep2_req = 0;
 	return 0;
@@ -3525,6 +3573,9 @@ static int atcphy_resume_early(struct device *dev)
 		if (atcphy->res.pipehandler)
 			apple_sleep_usb_aon_keep(((atcphy->res.pipehandler->start >> 32) - 7) / 4, false);
 		ret = atcphy_keep2_wake(atcphy, bits);
+		/* -ENODEV: the port may be unpowered, its DARTs stay held until a replug */
+		if (ret != -ENODEV)
+			atcphy_keep2_d_dart(atcphy, false, pm_resume_via_firmware());
 		if (!ret)
 			return 0;
 		if (ret != -ENODEV)
@@ -3723,7 +3774,6 @@ static void atcphy_ps_probe(struct device *dev, const char *when, bool clear_aon
  * after it is raised (the first arm D lowered it at suspend_late: the DART save read a gated page,
  * 11-29 14:41, no wake).
  */
-static const char * const keep2_d_darts[] = { "f02f00000.iommu", "f02f80000.iommu" };
 static struct device_link *keep2_d_links[ARRAY_SIZE(keep2_d_darts)];
 
 static void atcphy_keep2_d_link(struct apple_atcphy *atcphy, bool on)

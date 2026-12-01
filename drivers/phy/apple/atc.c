@@ -3431,6 +3431,17 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 			 */
 			atcphy_apply_tunables(atcphy, mode);
 			atcphy->hw->configure_post_tunable(atcphy, mode);
+			/*
+			 * As atcphy_configure(): a DP mode needs AUX back, or DCP's EDID read after
+			 * the wake gets no modes; it also forgets the link rate, so DCP's SetLinkRate
+			 * to the rate it had before the cut is applied instead of skipped.
+			 */
+			if (atcphy_modes[mode].enable_dp_aux)
+				atcphy_enable_dp_aux(atcphy);
+			if (atcphy->hw->gen == ATCPHY_GENERATION_T8103) {
+				core_set32(atcphy, CIO3PLL_CLK_CTRL, CIO3PLL_CLK_PCLK_EN);
+				core_set32(atcphy, CIO3PLL_CLK_CTRL, CIO3PLL_CLK_REFCLK_EN);
+			}
 			atcphy_configure_lanes(atcphy, mode);
 			core_set32(atcphy, ATCPHY_MISC, BIT(1));
 			core_clear32(atcphy, ATCPHY_MISC, BIT(1));

@@ -564,6 +564,9 @@ MODULE_PARM_DESC(keep2_c_mac, "bench: with keep2_c, the entry powers the PHY cor
 static bool keep2_c_phy;
 module_param(keep2_c_phy, bool, 0644);
 MODULE_PARM_DESC(keep2_c_phy, "bench: with keep2_c, the wake powers the PHY core up only (no PIPE park, no mode set), as macOS");
+static bool keep2_atc2_only = true;
+module_param(keep2_atc2_only, bool, 0644);
+MODULE_PARM_DESC(keep2_atc2_only, "bench: keep2 only on atc2 (j416s die 0), the port with the DART hold and arm D; the others sleep as sleep_keep_hcd");
 
 enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
@@ -766,6 +769,12 @@ struct apple_atcphy {
 
 	struct mutex lock;
 };
+
+/* keep2's arms on this port: atc0's xHCI never came back from them on NixOS (4 of 4, 11-30 and 12-02) */
+static bool atcphy_keep2_port(struct apple_atcphy *atcphy)
+{
+	return !keep2_atc2_only || !strncmp(dev_name(atcphy->dev), "f03000000.", 10);
+}
 
 static const struct {
 	const struct atcphy_mode_configuration normal;
@@ -2441,8 +2450,11 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	case PHY_MODE_USB_HOST:
 		if ((submode & ~(ATC_KEEP2_A | ATC_KEEP2_B | ATC_KEEP2_C)) == ATC_USB2_KEEP2) {
 			/* bench keep2: dwc3-apple's arms for this sleep (see atcphy_keep2_enter) */
-			if (!s2r_assume_cut || !atcphy->hw->restore_after_pd_off || !atcphy->res.pipehandler)
+			if (!s2r_assume_cut || !atcphy->hw->restore_after_pd_off || !atcphy->res.pipehandler ||
+			    !atcphy_keep2_port(atcphy)) {
+				atcphy->keep2_req = 0;
 				return -EOPNOTSUPP;
+			}
 			/* arm C rides on dwc3-apple's arm B (keep2=2), switched here: modules-only on NixOS */
 			if (keep2_c && (submode & ATC_KEEP2_B))
 				submode |= ATC_KEEP2_C;
@@ -3689,7 +3701,7 @@ static int atcphy_prepare(struct device *dev)
 	guard(mutex)(&atcphy->lock);
 	atcphy->keep2_aon = false;
 	if (!keep2_c || !s2r_assume_cut || !atcphy->res.pipehandler ||
-	    pm_suspend_target_state != PM_SUSPEND_MEM)
+	    pm_suspend_target_state != PM_SUSPEND_MEM || !atcphy_keep2_port(atcphy))
 		return 0;
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB2 && atcphy->mode != APPLE_ATCPHY_MODE_USB3 &&
 	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP)

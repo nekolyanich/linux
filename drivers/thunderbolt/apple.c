@@ -88,6 +88,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/dp-switch.h>
@@ -185,6 +186,10 @@ struct apple_cio {
 	int nhi_boot_status;
 
 	struct typec_thunderbolt_switch_dev *tbt_switch;
+
+	/* Bench: the complex is stopped across a system sleep, see apple_cio_pm_notify() */
+	struct notifier_block pm_nb;
+	bool stopped_for_sleep;
 };
 
 /**
@@ -1033,6 +1038,46 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 	return 0;
 }
 
+/*
+ * Bench (tanabota dl17-21): a real S2R cut leaves the CIO block in reset and its M3 without firmware,
+ * and nothing restarts it: the NHI's DART then hangs the wake in its resume_noirq (dl21). Stop the
+ * complex before the sleep as an unplug would, and start it again after as a plug would: the
+ * tunnel and the devices behind it come back as after a replug. Outside the device callbacks, so no
+ * child is added or removed during the device phases.
+ */
+static bool bench_stop_for_sleep = true;
+module_param(bench_stop_for_sleep, bool, 0644);
+
+static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_cio *acio = container_of(nb, struct apple_cio, pm_nb);
+	int ret;
+
+	guard(mutex)(&acio->lock);
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		if (!bench_stop_for_sleep || !acio->current_cable_info)
+			break;
+		dev_info(acio->dev, "bench: stopping the complex for the sleep (cable info %#x)\n",
+			 acio->current_cable_info);
+		apple_cio_stop(acio);
+		acio->stopped_for_sleep = true;
+		break;
+	case PM_POST_SUSPEND:
+		if (!acio->stopped_for_sleep)
+			break;
+		acio->stopped_for_sleep = false;
+		if (!acio->target_cable_info) {
+			dev_info(acio->dev, "bench: no cable after the sleep, the complex stays off\n");
+			break;
+		}
+		ret = apple_cio_start(acio);
+		dev_info(acio->dev, "bench: complex started again after the sleep: %d\n", ret);
+		break;
+	}
+	return NOTIFY_OK;
+}
+
 static int apple_cio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1106,6 +1151,9 @@ static int apple_cio_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(acio->tbt_switch),
 				     "Unable to register thunderbolt switch\n");
 
+	acio->pm_nb.notifier_call = apple_cio_pm_notify;
+	register_pm_notifier(&acio->pm_nb);
+
 	return 0;
 }
 
@@ -1113,6 +1161,7 @@ static void apple_cio_remove(struct platform_device *pdev)
 {
 	struct apple_cio *acio = platform_get_drvdata(pdev);
 
+	unregister_pm_notifier(&acio->pm_nb);
 	typec_thunderbolt_switch_unregister(acio->tbt_switch);
 
 	guard(mutex)(&acio->lock);

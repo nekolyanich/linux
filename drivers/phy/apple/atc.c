@@ -3437,7 +3437,8 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 		if (!ret && mode != APPLE_ATCPHY_MODE_OFF) {
 			/*
 			 * macOS: tunables and lanes, then MISC 0x7 -> 0x5 right before PHY_RESET_N.
-			 * MISC bit 1 comes back set from the cut and holds the SS lanes off: the
+			 * MISC bit 1 is set by our entry replay of macOS's power-down (MISC 0x7),
+			 * survives the cut and holds the SS lanes off: the
 			 * port is RxDetect at the wake and the device is lost (bench 0 of 5 without
 			 * the clear, 6 of 6 with it, both orientations).
 			 */

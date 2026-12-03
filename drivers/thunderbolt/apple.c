@@ -1097,6 +1097,53 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long action, 
 	return NOTIFY_OK;
 }
 
+/*
+ * Bench: "echo 1 > /sys/module/thunderbolt_apple/parameters/bench_cycle" stops every
+ * started ACIO complex as the sleep entry does, waits 2 s, and starts it again, with no
+ * sleep in between: does the tunnel's USB come back without the cut?
+ */
+#define APPLE_CIO_BENCH_MAX 4
+static struct apple_cio *bench_acios[APPLE_CIO_BENCH_MAX];
+static DEFINE_MUTEX(bench_acios_lock);
+
+static int bench_cycle_set(const char *val, const struct kernel_param *kp)
+{
+	u32 info[APPLE_CIO_BENCH_MAX] = {};
+	int i, ret;
+
+	guard(mutex)(&bench_acios_lock);
+	for (i = 0; i < APPLE_CIO_BENCH_MAX; i++) {
+		struct apple_cio *acio = bench_acios[i];
+
+		if (!acio)
+			continue;
+		guard(mutex)(&acio->lock);
+		if (!acio->current_cable_info)
+			continue;
+		info[i] = acio->current_cable_info;
+		dev_info(acio->dev, "bench: cycle: stopping the complex (cable info %#x)\n", info[i]);
+		apple_cio_stop(acio);
+	}
+	msleep(2000);
+	for (i = 0; i < APPLE_CIO_BENCH_MAX; i++) {
+		struct apple_cio *acio = bench_acios[i];
+
+		if (!acio || !info[i])
+			continue;
+		guard(mutex)(&acio->lock);
+		if (acio->current_cable_info || !acio->target_cable_info)
+			continue;
+		ret = apple_cio_start(acio);
+		dev_info(acio->dev, "bench: cycle: complex started again: %d\n", ret);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops bench_cycle_ops = {
+	.set = bench_cycle_set,
+};
+module_param_cb(bench_cycle, &bench_cycle_ops, NULL, 0200);
+
 static int apple_cio_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1172,6 +1219,15 @@ static int apple_cio_probe(struct platform_device *pdev)
 
 	acio->pm_nb.notifier_call = apple_cio_pm_notify;
 	register_pm_notifier(&acio->pm_nb);
+	scoped_guard(mutex, &bench_acios_lock) {
+		int i;
+
+		for (i = 0; i < APPLE_CIO_BENCH_MAX; i++)
+			if (!bench_acios[i]) {
+				bench_acios[i] = acio;
+				break;
+			}
+	}
 
 	return 0;
 }
@@ -1181,6 +1237,13 @@ static void apple_cio_remove(struct platform_device *pdev)
 	struct apple_cio *acio = platform_get_drvdata(pdev);
 
 	unregister_pm_notifier(&acio->pm_nb);
+	scoped_guard(mutex, &bench_acios_lock) {
+		int i;
+
+		for (i = 0; i < APPLE_CIO_BENCH_MAX; i++)
+			if (bench_acios[i] == acio)
+				bench_acios[i] = NULL;
+	}
 	typec_thunderbolt_switch_unregister(acio->tbt_switch);
 
 	guard(mutex)(&acio->lock);

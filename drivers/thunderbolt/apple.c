@@ -88,6 +88,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/delay.h>
 #include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/soc/apple/rtkit.h>
@@ -1047,6 +1048,8 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
  */
 static bool bench_stop_for_sleep = true;
 module_param(bench_stop_for_sleep, bool, 0644);
+static unsigned int bench_stop_settle_ms = 1000;
+module_param(bench_stop_settle_ms, uint, 0644);
 
 static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -1062,6 +1065,13 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long action, 
 			 acio->current_cable_info);
 		apple_cio_stop(acio);
 		acio->stopped_for_sleep = true;
+		/*
+		 * The stop's teardown runs on after it: the tunnel's USB devices
+		 * disconnect and the DCP releases its DP port within ~150 ms.
+		 * Racing the freeze and .suspend, it hung the entry (bench 0 of 4,
+		 * 8 of 8 with the wait).
+		 */
+		msleep(bench_stop_settle_ms);
 		break;
 	case PM_POST_SUSPEND:
 		if (!acio->stopped_for_sleep)

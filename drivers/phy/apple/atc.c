@@ -2376,6 +2376,42 @@ static void atcphy_regdump(struct apple_atcphy *atcphy, const char *when)
 		 readl(atcphy->regs.core + ATCPHY_MISC), d0, d10, d14);
 }
 
+static int atcphy_crumb_index(struct device *dev);
+
+/* Bench: write anything to usbdump_now to log every probed port's words now (atc0..3) */
+static struct apple_atcphy *atcphy_dump_ports[4];
+
+static int atcphy_usbdump_now_set(const char *val, const struct kernel_param *kp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(atcphy_dump_ports); i++) {
+		struct apple_atcphy *atcphy = READ_ONCE(atcphy_dump_ports[i]);
+
+		if (!atcphy)
+			continue;
+		guard(mutex)(&atcphy->lock);
+		if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
+			atcphy_regdump(atcphy, "now");
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops atcphy_usbdump_now_ops = {
+	.set = atcphy_usbdump_now_set,
+};
+module_param_cb(usbdump_now, &atcphy_usbdump_now_ops, NULL, 0200);
+
+static void atcphy_dump_port_remove(void *data)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(atcphy_dump_ports); i++)
+		if (atcphy_dump_ports[i] == data)
+			WRITE_ONCE(atcphy_dump_ports[i], NULL);
+}
+MODULE_PARM_DESC(usbdump_now, "bench: write to log the usbdump words of every powered port now");
+
 static int __atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
 	int ret = 0;
@@ -3065,6 +3101,14 @@ static int atcphy_probe(struct platform_device *pdev)
 
 	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
 	atcphy->pipehandler_up = false;
+
+	ret = atcphy_crumb_index(dev);
+	if (ret >= 0) {
+		WRITE_ONCE(atcphy_dump_ports[ret], atcphy);
+		ret = devm_add_action_or_reset(dev, atcphy_dump_port_remove, atcphy);
+		if (ret)
+			return ret;
+	}
 
 	if (s2r_assume_cut && atcphy->hw->restore_after_pd_off) {
 		atcphy->pm_nb.notifier_call = atcphy_pm_notify;

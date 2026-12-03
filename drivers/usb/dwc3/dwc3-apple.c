@@ -533,7 +533,6 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 	struct dwc3 *dwc = &appledwc->dwc;
 	int i, ret;
 
-	phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_HOST);
 	ret = reset_control_deassert(appledwc->reset);
 	if (ret)
 		return ret;
@@ -550,6 +549,12 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 		phy_exit(dwc->usb2_generic_phy[i]);
 	}
 
+	/*
+	 * Host mode once the core is out of reset, as the root hub selects it at a plug: selected
+	 * before, on a PHY the restore already runs, the USB2 port sees no connection for the
+	 * session (aurora 154e31b133ab; the Dell's USB2 hub after a wake, 12-03).
+	 */
+	phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_HOST);
 	dwc3_apple_setup_cio(appledwc);
 	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
 	dwc3_enable_susphy(dwc, true);

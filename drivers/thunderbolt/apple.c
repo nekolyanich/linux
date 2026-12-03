@@ -1014,6 +1014,13 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 	if (acio->target_cable_info == acio->current_cable_info)
 		return 0;
 
+	/* Stopped for a sleep: the PM notifier starts it after the wake, with this target */
+	if (acio->stopped_for_sleep) {
+		dev_info(acio->dev, "bench: cable info 0x%x kept for the start after the sleep\n",
+			 acio->target_cable_info);
+		return 0;
+	}
+
 	/*
 	 * Transitions between different cables without a shutdown inbetween are invalid and can
 	 * only happen when there's a bug inside the Type-C PD driver. If we tried such a
@@ -1077,6 +1084,8 @@ static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long action, 
 		if (!acio->stopped_for_sleep)
 			break;
 		acio->stopped_for_sleep = false;
+		if (acio->current_cable_info)
+			break;
 		if (!acio->target_cable_info) {
 			dev_info(acio->dev, "bench: no cable after the sleep, the complex stays off\n");
 			break;

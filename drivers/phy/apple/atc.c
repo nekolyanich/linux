@@ -750,6 +750,7 @@ struct apple_atcphy {
 	u8 keep2_slept;
 	bool keep2_skip_usb2_on;
 	bool usb2_host; /* the USB2 PHY's last set_mode was host */
+	bool usb2_after_cut; /* bench usb2_repower_wake: restored after a power cut, not yet re-powered */
 	bool keep2_clear;
 	bool keep2_aon;
 	bool keep2_faulted;
@@ -2525,6 +2526,40 @@ static void atcphy_sig_trace(struct apple_atcphy *atcphy, const char *when, int 
 			 readl(atcphy->regs.usb2phy + USB2PHY_SIG));
 }
 
+/*
+ * Bench (usb2_repower_wake): candidate fixes for the Dell's USB2 line lost after a wake (12-04), one per
+ * sigtrace reading. The restore at resume_early powers the USB2 PHY before dwc3 re-inits its core; if a
+ * later step drops the line (SIG 0x41700f), power the USB2 PHY off and on again after that step, once per
+ * wake, before xHCI starts: 1 = at the USB2 host set_mode (after the reset deassert and dwc3_core_init),
+ * 2 = at the USB3 set_mode (after PRTCAP host and SUSPHY). 0 = off. Not checked against macOS (its wake
+ * writes no SIG and runs no USB2 power-off).
+ */
+static int usb2_repower_wake;
+module_param(usb2_repower_wake, int, 0644);
+MODULE_PARM_DESC(usb2_repower_wake, "bench: after a power cut, re-power the USB2 PHY once at 1 = the USB2 host set_mode, 2 = the USB3 set_mode; 0 = off");
+
+static void atcphy_usb2_power_off(struct apple_atcphy *atcphy);
+static void atcphy_usb2_power_on(struct apple_atcphy *atcphy);
+
+static void atcphy_usb2_repower_wake(struct apple_atcphy *atcphy, int at)
+{
+	u32 before;
+
+	if (usb2_repower_wake != at || !atcphy->usb2_after_cut || !atcphy->usb2_host)
+		return;
+	atcphy->usb2_after_cut = false;
+	if (atcphy->keep2_skip_usb2_on) {
+		dev_info(atcphy->dev, "usb2 repower at %d: skipped, keep2 holds the USB2 PHY\n", at);
+		return;
+	}
+	before = readl(atcphy->regs.usb2phy + USB2PHY_SIG);
+	atcphy_usb2_power_off(atcphy);
+	udelay(100);
+	atcphy_usb2_power_on(atcphy);
+	dev_info(atcphy->dev, "usb2 repower at %d: sig %#x -> %#x\n", at, before,
+		 readl(atcphy->regs.usb2phy + USB2PHY_SIG));
+}
+
 static int __atcphy_usb2_set_mode(struct apple_atcphy *atcphy, enum phy_mode mode, int submode);
 
 static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
@@ -2535,6 +2570,8 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	guard(mutex)(&atcphy->lock);
 	atcphy_sig_trace(atcphy, "u2 set_mode before", mode, submode);
 	ret = __atcphy_usb2_set_mode(atcphy, mode, submode);
+	if (!ret && mode == PHY_MODE_USB_HOST && !submode)
+		atcphy_usb2_repower_wake(atcphy, 1);
 	atcphy_sig_trace(atcphy, "u2 set_mode after", mode, submode);
 	return ret;
 }
@@ -2627,6 +2664,8 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	guard(mutex)(&atcphy->lock);
 	atcphy_sig_trace(atcphy, "u3 set_mode before", mode, submode);
+	if (mode == PHY_MODE_USB_HOST)
+		atcphy_usb2_repower_wake(atcphy, 2);
 
 	/*
 	 * We may get multiple calls to set_mode (for host mode e.g. at least one from the dwc3 glue
@@ -3785,6 +3824,7 @@ restore:
 		dev_warn(dev, "Failed to restore mode %d after the power cut: %d\n", mode, ret);
 	else
 		dev_info(dev, "s2r: restored mode %d after the power cut\n", mode);
+	atcphy->usb2_after_cut = !ret;
 	atcphy_regdump(atcphy, "wake, after the restore");
 	return 0;
 }
@@ -3829,6 +3869,7 @@ static void atcphy_complete(struct device *dev)
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
 	guard(mutex)(&atcphy->lock);
+	atcphy->usb2_after_cut = false;
 	if (atcphy->keep2_aon) {
 		atcphy->keep2_aon = false;
 		apple_sleep_usb_aon_keep(atcphy_aon_index(atcphy), false);

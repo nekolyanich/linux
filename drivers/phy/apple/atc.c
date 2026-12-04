@@ -2508,11 +2508,39 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	return ret;
 }
 
+/*
+ * Bench (usb2_sig_trace): the USB2 PHY's SIG word (0xc1700f working, 0x41700f with the Dell's hub
+ * lost after a wake, 12-04) as each set_mode call from dwc3's core re-init enters and leaves:
+ * USB2 set_mode's "before" follows the reset deassert and dwc3_core_init(), USB3 set_mode's
+ * follows PRTCAP host and SUSPHY. Read-only.
+ */
+static bool usb2_sig_trace = true;
+module_param(usb2_sig_trace, bool, 0644);
+MODULE_PARM_DESC(usb2_sig_trace, "bench: log the USB2 PHY SIG word around each USB2/USB3 set_mode call");
+
+static void atcphy_sig_trace(struct apple_atcphy *atcphy, const char *when, int mode, int submode)
+{
+	if (usb2_sig_trace && atcphy->regs.usb2phy)
+		dev_info(atcphy->dev, "sigtrace %s mode %d sub %#x: sig %#x\n", when, mode, submode,
+			 readl(atcphy->regs.usb2phy + USB2PHY_SIG));
+}
+
+static int __atcphy_usb2_set_mode(struct apple_atcphy *atcphy, enum phy_mode mode, int submode);
+
 static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
+	atcphy_sig_trace(atcphy, "u2 set_mode before", mode, submode);
+	ret = __atcphy_usb2_set_mode(atcphy, mode, submode);
+	atcphy_sig_trace(atcphy, "u2 set_mode after", mode, submode);
+	return ret;
+}
+
+static int __atcphy_usb2_set_mode(struct apple_atcphy *atcphy, enum phy_mode mode, int submode)
+{
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
@@ -2598,6 +2626,7 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 
 	guard(mutex)(&atcphy->lock);
+	atcphy_sig_trace(atcphy, "u3 set_mode before", mode, submode);
 
 	/*
 	 * We may get multiple calls to set_mode (for host mode e.g. at least one from the dwc3 glue

@@ -553,6 +553,15 @@ enum atcphy_lane_mode {
 static bool s2r_assume_cut;
 
 /* bench keep2 arm C: dwc3-apple's arm B with macOS's wake order and the pwrctl +0x18 restore pulse */
+/*
+ * The USB2 PHY's SIG bits 22-24: macOS writes them at its first SIG write after boot (0x1c17004, then the VBUS
+ * force bits); iBoot leaves bits 22-23 set (0xc1700f). A power cut clears bit 23, and without it the port sees no
+ * connection (the Dell's USB2 hub after a wake, SIG 0x41700f). Set before the VBUS force bits at every power-on.
+ */
+static uint usb2_sig_set = BIT(23);
+module_param(usb2_sig_set, uint, 0644);
+MODULE_PARM_DESC(usb2_sig_set, "bits of SIG 22-24 set at every USB2 PHY power-on (default bit 23; 0 = off; macOS 0x1c00000)");
+
 static bool keep2_c;
 module_param(keep2_c, bool, 0644);
 MODULE_PARM_DESC(keep2_c, "bench: with dwc3_apple.keep2=2, run arm C (macOS's wake order with the pwrctl restore pulse)");
@@ -1942,6 +1951,8 @@ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
 	/* keep2: a restore after the cut with the USB2 PHY kept (suspended, given back) */
 	if (atcphy->keep2_skip_usb2_on)
 		return;
+	if (usb2_sig_set & GENMASK(24, 22))
+		set32(atcphy->regs.usb2phy + USB2PHY_SIG, usb2_sig_set & GENMASK(24, 22));
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
 	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
 		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);

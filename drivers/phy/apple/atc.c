@@ -2376,6 +2376,23 @@ static void atcphy_regdump(struct apple_atcphy *atcphy, const char *when)
 		 readl(atcphy->regs.core + ATCPHY_MISC), d0, d10, d14);
 }
 
+/* Bench: the first 16 words of the USB2 PHY and of the PIPE handler, to diff a dead USB2 line against a live one */
+static void atcphy_regdump_wide(struct apple_atcphy *atcphy)
+{
+	void __iomem *u = atcphy->regs.usb2phy, *ph = atcphy->regs.pipehandler;
+	u32 w[16];
+	int i;
+
+	if (!u || !ph)
+		return;
+	for (i = 0; i < 16; i++)
+		w[i] = readl(u + 4 * i);
+	dev_info(atcphy->dev, "usbdump wide u2: %*ph\n", (int)sizeof(w), w);
+	for (i = 0; i < 16; i++)
+		w[i] = readl(ph + 4 * i);
+	dev_info(atcphy->dev, "usbdump wide ph: %*ph\n", (int)sizeof(w), w);
+}
+
 static int atcphy_crumb_index(struct device *dev);
 
 /* Bench: write anything to usbdump_now to log every probed port's words now (atc0..3) */
@@ -2391,8 +2408,10 @@ static int atcphy_usbdump_now_set(const char *val, const struct kernel_param *kp
 		if (!atcphy)
 			continue;
 		guard(mutex)(&atcphy->lock);
-		if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
+		if (atcphy->mode != APPLE_ATCPHY_MODE_OFF) {
 			atcphy_regdump(atcphy, "now");
+			atcphy_regdump_wide(atcphy);
+		}
 	}
 	return 0;
 }

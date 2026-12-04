@@ -9,6 +9,7 @@
  */
 
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/suspend.h>
@@ -528,6 +529,39 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 module_param(sleep_keep_hcd, bool, 0444);
 MODULE_PARM_DESC(sleep_keep_hcd, "Keep the xHCI host over a suspend to RAM and set the core up again after a power cut (with phy-apple-atc s2r_assume_cut, without sleep_stop)");
 
+/*
+ * Bench (reinit_dump): read-only, at each core_reinit step, the USB2 PHY's SIG word (atc
+ * usb2phy +0x08: 0xc1700f working, 0x41700f with the Dell's hub lost after a wake, 12-04) and
+ * the core's GUSB2PHYCFG/GCTL, to find the step that drops the USB2 line.
+ */
+static bool reinit_dump = true;
+module_param(reinit_dump, bool, 0644);
+MODULE_PARM_DESC(reinit_dump, "bench: log the USB2 PHY SIG and GUSB2PHYCFG/GCTL at each core re-init step after a power cut");
+
+static void dwc3_apple_reinit_dump(struct dwc3_apple *appledwc, const char *step)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+	struct phy *phy = dwc->usb2_generic_phy[0];
+	struct device_node *np = phy ? phy->dev.parent->of_node : NULL;
+	void __iomem *u2 = NULL;
+	u32 sig = 0xdeadbeef;
+	int idx;
+
+	if (!reinit_dump)
+		return;
+	if (np) {
+		idx = of_property_match_string(np, "reg-names", "usb2phy");
+		if (idx >= 0)
+			u2 = of_iomap(np, idx);
+	}
+	if (u2) {
+		sig = readl(u2 + 0x08);
+		iounmap(u2);
+	}
+	dev_info(appledwc->dev, "reinit_dump %s: sig %#x gusb2phycfg %#x gctl %#x\n", step, sig,
+		 dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)), dwc3_readl(dwc, DWC3_GCTL));
+}
+
 static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 {
 	struct dwc3 *dwc = &appledwc->dwc;
@@ -536,9 +570,11 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 	ret = reset_control_deassert(appledwc->reset);
 	if (ret)
 		return ret;
+	dwc3_apple_reinit_dump(appledwc, "deasserted");
 	ret = dwc3_core_init(dwc);
 	if (ret)
 		return ret;
+	dwc3_apple_reinit_dump(appledwc, "core_init");
 	/* dwc3_core_init() took PHY references the core holds already (aurora's). */
 	for (i = 0; i < dwc->num_usb3_ports; i++) {
 		phy_power_off(dwc->usb3_generic_phy[i]);
@@ -548,6 +584,7 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 		phy_power_off(dwc->usb2_generic_phy[i]);
 		phy_exit(dwc->usb2_generic_phy[i]);
 	}
+	dwc3_apple_reinit_dump(appledwc, "phy_put");
 
 	/*
 	 * Host mode once the core is out of reset, as the root hub selects it at a plug: selected
@@ -555,14 +592,18 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 	 * session (aurora 154e31b133ab; the Dell's USB2 hub after a wake, 12-03).
 	 */
 	phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_HOST);
+	dwc3_apple_reinit_dump(appledwc, "u2_host");
 	dwc3_apple_setup_cio(appledwc);
 	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
+	dwc3_apple_reinit_dump(appledwc, "ptrcap");
 	dwc3_enable_susphy(dwc, true);
+	dwc3_apple_reinit_dump(appledwc, "susphy");
 	/* The PHY's restore left the PIPE parked: route it to USB3 before xHCI starts. */
 	ret = phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_HOST);
 	if (ret)
 		dev_warn(appledwc->dev, "USB3 PHY setup failed after the power cut, USB2 only: %d\n",
 			 ret);
+	dwc3_apple_reinit_dump(appledwc, "u3_host");
 	return 0;
 }
 

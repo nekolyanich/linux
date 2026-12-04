@@ -552,16 +552,17 @@ enum atcphy_lane_mode {
 
 static bool s2r_assume_cut;
 
-/* bench keep2 arm C: dwc3-apple's arm B with macOS's wake order and the pwrctl +0x18 restore pulse */
 /*
- * The USB2 PHY's SIG bits 22-24: macOS writes them at its first SIG write after boot (0x1c17004, then the VBUS
- * force bits); iBoot leaves bits 22-23 set (0xc1700f). A power cut clears bit 23, and without it the port sees no
- * connection (the Dell's USB2 hub after a wake, SIG 0x41700f). Set before the VBUS force bits at every power-on.
+ * A USB2 port in host mode gets SIG's host bits before the PHY is started at a power-on, as it has them at boot
+ * (iBoot's 0xc1700f) and over a macOS sleep (SIG lives in AON and is never rewritten at the wake). After a power cut
+ * SIG is back at its reset value (0x1c10004, host 0), and selecting host on the running PHY afterwards leaves the
+ * port without a connection (the Dell's USB2 hub after a wake: SIG 0x41700f, PORTSC RxDetect; aurora da332fd028f9).
  */
-static uint usb2_sig_set = BIT(23);
-module_param(usb2_sig_set, uint, 0644);
-MODULE_PARM_DESC(usb2_sig_set, "bits of SIG 22-24 set at every USB2 PHY power-on (default bit 23; 0 = off; macOS 0x1c00000)");
+static bool usb2_host_first = true;
+module_param(usb2_host_first, bool, 0644);
+MODULE_PARM_DESC(usb2_host_first, "a USB2 port last in host mode gets SIG's host bits before the PHY starts at a power-on");
 
+/* bench keep2 arm C: dwc3-apple's arm B with macOS's wake order and the pwrctl +0x18 restore pulse */
 static bool keep2_c;
 module_param(keep2_c, bool, 0644);
 MODULE_PARM_DESC(keep2_c, "bench: with dwc3_apple.keep2=2, run arm C (macOS's wake order with the pwrctl restore pulse)");
@@ -748,6 +749,7 @@ struct apple_atcphy {
 	u8 keep2_req;
 	u8 keep2_slept;
 	bool keep2_skip_usb2_on;
+	bool usb2_host; /* the USB2 PHY's last set_mode was host */
 	bool keep2_clear;
 	bool keep2_aon;
 	bool keep2_faulted;
@@ -1951,8 +1953,8 @@ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
 	/* keep2: a restore after the cut with the USB2 PHY kept (suspended, given back) */
 	if (atcphy->keep2_skip_usb2_on)
 		return;
-	if (usb2_sig_set & GENMASK(24, 22))
-		set32(atcphy->regs.usb2phy + USB2PHY_SIG, usb2_sig_set & GENMASK(24, 22));
+	if (usb2_host_first && atcphy->usb2_host)
+		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
 	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
 		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
@@ -2533,10 +2535,12 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 			atcphy->keep2_req = submode & (ATC_KEEP2_A | ATC_KEEP2_B | ATC_KEEP2_C);
 			return 0;
 		}
+		atcphy->usb2_host = true;
 		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	case PHY_MODE_USB_DEVICE:
 		atcphy->keep2_req = 0;
+		atcphy->usb2_host = false;
 		clear32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	default:

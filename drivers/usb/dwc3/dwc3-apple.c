@@ -497,6 +497,25 @@ MODULE_PARM_DESC(sleep_stop, "Stop the controller for a suspend to RAM and start
  * and the freezer, before the children's prepare) and refuses the sleep if it failed. The start
  * after the sleep is queued behind it on the same ordered queue, never waited for in the chain.
  */
+#define APPLE_ATC_USB2_KEEP2_ASK	(0x6b320000 | BIT(7))
+
+/*
+ * A kept port whose PHY is in a USB4/TBT tunnel (or DP only) or not in keep2's ports is stopped
+ * instead: the tunnel goes down with the ACIO stop anyway, and only plain USB keeps its devices.
+ */
+static bool dwc3_apple_keep_asks(struct dwc3_apple *appledwc)
+{
+	struct phy *phy = appledwc->dwc.usb2_generic_phy[0];
+	int ret;
+
+	if (appledwc->state != DWC3_APPLE_HOST || !phy)
+		return false;
+	ret = phy_set_mode_ext(phy, PHY_MODE_USB_HOST, APPLE_ATC_USB2_KEEP2_ASK);
+	if (ret)
+		dev_info(appledwc->dev, "sleep: the port won't keep its host (%d), stopping it\n", ret);
+	return !ret;
+}
+
 static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 {
 	struct dwc3_apple *appledwc = container_of(work, struct dwc3_apple, sleep_stop_work);
@@ -506,7 +525,7 @@ static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 	guard(mutex)(&appledwc->lock);
 	appledwc->sleep_stop_ret = 0;
 	appledwc->sleep_state = appledwc->state;
-	if (dwc3_apple_keeps(appledwc))
+	if (dwc3_apple_keeps(appledwc) && dwc3_apple_keep_asks(appledwc))
 		return;
 	if (appledwc->state != DWC3_APPLE_HOST && appledwc->state != DWC3_APPLE_DEVICE)
 		return;

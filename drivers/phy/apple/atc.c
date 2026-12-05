@@ -783,9 +783,14 @@ struct apple_atcphy {
 };
 
 /* keep2's arms on this port: atc0's xHCI never came back from them on NixOS (4 of 4, 11-30 and 12-02) */
+static bool keep2_atc1;
+module_param(keep2_atc1, bool, 0644);
+MODULE_PARM_DESC(keep2_atc1, "bench: with keep2_atc2_only, also run keep2 on atc1 (the Dell's port; macOS keeps ATC1_USB_AON over the sleep)");
+
 static bool atcphy_keep2_port(struct apple_atcphy *atcphy)
 {
-	return !keep2_atc2_only || !strncmp(dev_name(atcphy->dev), "f03000000.", 10);
+	return !keep2_atc2_only || !strncmp(dev_name(atcphy->dev), "f03000000.", 10) ||
+	       (keep2_atc1 && !strncmp(dev_name(atcphy->dev), "b03000000.", 10));
 }
 
 static const struct {

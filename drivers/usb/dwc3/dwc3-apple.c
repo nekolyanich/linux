@@ -193,6 +193,24 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *appledwc, u32 mode)
 
 static const struct dwc3_glue_ops dwc3_apple_keep_glue_ops;
 static bool sleep_keep_hcd;
+static unsigned int sleep_keep_atc;
+
+/*
+ * sleep_keep_hcd's ports: all, or with sleep_keep_atc set only the ATCs in its mask (bit N: atcN,
+ * from the controller's address as phy-apple-atc's usb_aon index). The others take sleep_stop's
+ * path when it is on: the daily entry keeps a stick on atc2 and stops atc1's Dell tree.
+ */
+static bool dwc3_apple_keeps(struct dwc3_apple *appledwc)
+{
+	int atc;
+
+	if (!sleep_keep_hcd)
+		return false;
+	if (!sleep_keep_atc)
+		return true;
+	atc = ((appledwc->mmio_resource->start >> 32) - 7) / 4;
+	return atc >= 0 && atc < 32 && (sleep_keep_atc & BIT(atc));
+}
 
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 {
@@ -203,7 +221,7 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	WARN_ON_ONCE(appledwc->state != DWC3_APPLE_PROBE_PENDING);
 
 	appledwc->dwc.dev = appledwc->dev;
-	if (sleep_keep_hcd)
+	if (dwc3_apple_keeps(appledwc))
 		appledwc->dwc.glue_ops = &dwc3_apple_keep_glue_ops;
 	probe_data.dwc = &appledwc->dwc;
 	probe_data.res = appledwc->mmio_resource;
@@ -488,6 +506,8 @@ static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 	guard(mutex)(&appledwc->lock);
 	appledwc->sleep_stop_ret = 0;
 	appledwc->sleep_state = appledwc->state;
+	if (dwc3_apple_keeps(appledwc))
+		return;
 	if (appledwc->state != DWC3_APPLE_HOST && appledwc->state != DWC3_APPLE_DEVICE)
 		return;
 	ret = dwc3_apple_exit(appledwc);
@@ -593,7 +613,9 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
  * before it has removed the host, which waits for this resume.
  */
 module_param(sleep_keep_hcd, bool, 0444);
-MODULE_PARM_DESC(sleep_keep_hcd, "Keep the xHCI host over a suspend to RAM and set the core up again after a power cut (with phy-apple-atc s2r_assume_cut, without sleep_stop)");
+MODULE_PARM_DESC(sleep_keep_hcd, "Keep the xHCI host over a suspend to RAM and set the core up again after a power cut (with phy-apple-atc s2r_assume_cut; without sleep_stop, or with it and sleep_keep_atc)");
+module_param(sleep_keep_atc, uint, 0444);
+MODULE_PARM_DESC(sleep_keep_atc, "With sleep_keep_hcd: keep only these ATC ports (bit N: atcN), the others follow sleep_stop");
 
 static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 {

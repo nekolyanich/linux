@@ -19,6 +19,8 @@
 #include <linux/workqueue.h>
 #include <linux/pm_domain.h>
 #include <linux/device/faux.h>
+#include <linux/iopoll.h>
+#include <linux/ktime.h>
 
 #include "glue.h"
 #include "io.h"
@@ -121,6 +123,7 @@ struct dwc3_apple {
 
 	/* keep2: the arms armed for this sleep, and the globals saved before xHCI's CSS */
 	unsigned int keep2_bits;
+	bool keep2_link_wait;
 	u32 keep2_regs[16];
 };
 
@@ -810,6 +813,7 @@ static int dwc3_apple_keep2_resume(struct dwc3_apple *appledwc, unsigned int bit
 		 restored ? "restored by the D0 exit (GCTL as saved): no global writes, as macOS" :
 		 kept ? "kept its registers" : "lost them: globals written back",
 		 guid, gctl, dwc3_readl(dwc, DWC3_GCTL));
+	appledwc->keep2_link_wait = true;
 	return 0;
 }
 
@@ -846,9 +850,56 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 	return 1;
 }
 
+/*
+ * A kept SS link comes back through Inactive/Polling/Recovery after the D0 exit and settles in U3
+ * (or Resume) a little later. The hub reads the port right after xHCI's resume: caught Inactive it
+ * takes the device for gone (reset-resume, failed warm reset, disconnect), 140 ms later the port reads
+ * U3 again (Tanabota 12-05 sleep 14). Wait for the links to settle before the root hubs resume.
+ */
+#define KEEP2_LINK_WAIT_MS	300
+#define XHCI_PORTSC_PLS(v)	(((v) >> 5) & 0xf)
+
+static void dwc3_apple_post_host_resume(struct dwc3 *dwc, void __iomem *xhci_regs)
+{
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	void __iomem *ports;
+	u32 first[8], last[8];
+	unsigned int n, i, waiting;
+	ktime_t start;
+
+	if (!appledwc->keep2_link_wait || !xhci_regs)
+		return;
+	appledwc->keep2_link_wait = false;
+	ports = xhci_regs + readb(xhci_regs) + 0x400;
+	n = min(readl(xhci_regs + 4) >> 24, (u32)ARRAY_SIZE(first));
+	start = ktime_get();
+	for (i = 0; i < n; i++)
+		first[i] = last[i] = readl(ports + 0x10 * i);
+	do {
+		waiting = 0;
+		for (i = 0; i < n; i++) {
+			unsigned int pls;
+
+			last[i] = readl(ports + 0x10 * i);
+			pls = XHCI_PORTSC_PLS(last[i]);
+			/* Inactive, Polling, Recovery: the link is still training */
+			if (pls == 6 || pls == 7 || pls == 8)
+				waiting++;
+		}
+		if (!waiting)
+			break;
+		usleep_range(1000, 2000);
+	} while (ktime_ms_delta(ktime_get(), start) < KEEP2_LINK_WAIT_MS);
+	for (i = 0; i < n; i++)
+		dev_info(appledwc->dev, "keep2: wake, port %u link: PORTSC %#x (PLS %u) -> %#x (PLS %u) after %lld ms%s\n",
+			 i + 1, first[i], XHCI_PORTSC_PLS(first[i]), last[i], XHCI_PORTSC_PLS(last[i]),
+			 ktime_ms_delta(ktime_get(), start), waiting ? ", still training" : "");
+}
+
 static const struct dwc3_glue_ops dwc3_apple_keep_glue_ops = {
 	.pre_host_suspend = dwc3_apple_pre_host_suspend,
 	.pre_host_resume = dwc3_apple_pre_host_resume,
+	.post_host_resume = dwc3_apple_post_host_resume,
 };
 
 static void dwc3_apple_pm_notifier_remove(void *data)

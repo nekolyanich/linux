@@ -549,6 +549,8 @@ enum atcphy_lane_mode {
 #define ATC_KEEP2_A			BIT(0)
 #define ATC_KEEP2_B			BIT(1)
 #define ATC_KEEP2_C			BIT(2)
+/* dwc3-apple asks, at the sleep's start, whether this port would keep its host: no state change */
+#define ATC_KEEP2_ASK			BIT(7)
 
 static bool s2r_assume_cut;
 
@@ -574,9 +576,9 @@ MODULE_PARM_DESC(keep2_c_mac, "bench: with keep2_c, the entry powers the PHY cor
 static bool keep2_c_phy;
 module_param(keep2_c_phy, bool, 0644);
 MODULE_PARM_DESC(keep2_c_phy, "bench: with keep2_c, the wake powers the PHY core up only (no PIPE park, no mode set), as macOS");
-static bool keep2_atc2_only = true;
-module_param(keep2_atc2_only, bool, 0644);
-MODULE_PARM_DESC(keep2_atc2_only, "bench: keep2 only on atc2 (j416s die 0), the port with the DART hold and arm D; the others sleep as sleep_keep_hcd");
+static unsigned int keep2_ports = BIT(2);
+module_param(keep2_ports, uint, 0644);
+MODULE_PARM_DESC(keep2_ports, "keep2 on these ATC ports (bit N: atcN, j416s die 0); the others sleep as sleep_keep_hcd or are stopped");
 
 enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
@@ -754,6 +756,8 @@ struct apple_atcphy {
 	bool keep2_clear;
 	bool keep2_aon;
 	bool keep2_faulted;
+	bool keep2_d_held[2];
+	struct device_link *keep2_d_links[2];
 	void __iomem *pwrctl;
 
 	struct {
@@ -782,15 +786,32 @@ struct apple_atcphy {
 	struct mutex lock;
 };
 
-/* keep2's arms on this port: atc0's xHCI never came back from them on NixOS (4 of 4, 11-30 and 12-02) */
-static bool keep2_atc1;
-module_param(keep2_atc1, bool, 0644);
-MODULE_PARM_DESC(keep2_atc1, "bench: with keep2_atc2_only, also run keep2 on atc1 (the Dell's port; macOS keeps ATC1_USB_AON over the sleep)");
+/* atcN from the PHY's address on die 0 (0x703000000 + N * 0x400000000), or -1 */
+static int atcphy_atc_index(struct apple_atcphy *atcphy)
+{
+	unsigned long long a;
 
+	if (sscanf(dev_name(atcphy->dev), "%llx.", &a) != 1 || (a & 0xffffffff) != 0x03000000)
+		return -1;
+	a >>= 32;
+	if (a < 7 || (a - 7) % 4 || (a - 7) / 4 > 3)
+		return -1;
+	return (a - 7) / 4;
+}
+
+/* keep2's arms on this port (keep2_ports; atc0's xHCI never came back from half of them, 4 of 4, 11-30 and 12-02) */
 static bool atcphy_keep2_port(struct apple_atcphy *atcphy)
 {
-	return !keep2_atc2_only || !strncmp(dev_name(atcphy->dev), "f03000000.", 10) ||
-	       (keep2_atc1 && !strncmp(dev_name(atcphy->dev), "b03000000.", 10));
+	int n = atcphy_atc_index(atcphy);
+
+	return n >= 0 && (keep2_ports & BIT(n));
+}
+
+/* the port's mode keeps a host over a sleep: plain USB, not a USB4/TBT tunnel or DP only */
+static bool atcphy_keep2_mode(struct apple_atcphy *atcphy)
+{
+	return atcphy->mode == APPLE_ATCPHY_MODE_USB2 || atcphy->mode == APPLE_ATCPHY_MODE_USB3 ||
+	       atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP;
 }
 
 static const struct {
@@ -2586,10 +2607,13 @@ static int __atcphy_usb2_set_mode(struct apple_atcphy *atcphy, enum phy_mode mod
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
+		if (submode == (ATC_USB2_KEEP2 | ATC_KEEP2_ASK))
+			return s2r_assume_cut && atcphy->hw->restore_after_pd_off && atcphy->res.pipehandler &&
+			       atcphy_keep2_port(atcphy) && atcphy_keep2_mode(atcphy) ? 0 : -EOPNOTSUPP;
 		if ((submode & ~(ATC_KEEP2_A | ATC_KEEP2_B | ATC_KEEP2_C)) == ATC_USB2_KEEP2) {
 			/* bench keep2: dwc3-apple's arms for this sleep (see atcphy_keep2_enter) */
 			if (!s2r_assume_cut || !atcphy->hw->restore_after_pd_off || !atcphy->res.pipehandler ||
-			    !atcphy_keep2_port(atcphy)) {
+			    !atcphy_keep2_port(atcphy) || !atcphy_keep2_mode(atcphy)) {
 				atcphy->keep2_req = 0;
 				return -EOPNOTSUPP;
 			}
@@ -3310,12 +3334,13 @@ static bool keep2_d;
 module_param(keep2_d, bool, 0644);
 MODULE_PARM_DESC(keep2_d, "bench: with keep2_c, lower atc2_usb at the keep2 entry and raise it at the wake, as macOS");
 
-#define KEEP2_D_PS_USB		0x29e2800d8ULL
+/* atcN_usb's PS word, pmgr[1] +0xc8 + 8 * N (atc2_usb +0xd8 in W-d) */
+#define KEEP2_D_PS_USB(n)	(0x29e2800c8ULL + 8 * (n))
 #define KEEP2_D_ACTUAL(v)	(((v) >> 4) & 0xf)
 
 static bool atcphy_keep2_d_mine(struct apple_atcphy *atcphy)
 {
-	return keep2_d && keep2_c && !strncmp(dev_name(atcphy->dev), "f03000000.", 10);
+	return keep2_d && keep2_c && atcphy_keep2_port(atcphy);
 }
 
 /* true when atc2_usb is up (or arm D is not in play): pwrctl and the PHY may be read */
@@ -3326,7 +3351,7 @@ static bool atcphy_keep2_d_up(struct apple_atcphy *atcphy)
 
 	if (!atcphy_keep2_d_mine(atcphy))
 		return true;
-	ps = ioremap_np(KEEP2_D_PS_USB, 4);
+	ps = ioremap_np(KEEP2_D_PS_USB(atcphy_atc_index(atcphy)), 4);
 	if (!ps)
 		return false;
 	v = readl(ps);
@@ -3342,14 +3367,14 @@ static void atcphy_keep2_d_lower(struct apple_atcphy *atcphy)
 
 	if (!atcphy_keep2_d_mine(atcphy))
 		return;
-	ps = ioremap_np(KEEP2_D_PS_USB, 4);
+	ps = ioremap_np(KEEP2_D_PS_USB(atcphy_atc_index(atcphy)), 4);
 	if (!ps)
 		return;
 	v = readl(ps);
 	/* macOS writes 0x03f0: target 0, AUTO off, the history bits written to clear them */
 	writel((v & ~(GENMASK(3, 0) | BIT(11) | BIT(28) | BIT(31))) | BIT(8) | BIT(9), ps);
 	ret = readl_poll_timeout_atomic(ps, cur, KEEP2_D_ACTUAL(cur) == 0, 1, 1000);
-	dev_info(atcphy->dev, "keep2: D: atc2_usb lowered at the entry: %#x -> %#x (%d)\n", v, cur, ret);
+	dev_info(atcphy->dev, "keep2: D: atc%d_usb lowered at the entry: %#x -> %#x (%d)\n", atcphy_atc_index(atcphy), v, cur, ret);
 	iounmap(ps);
 }
 
@@ -3361,7 +3386,7 @@ static void atcphy_keep2_d_raise(struct apple_atcphy *atcphy)
 
 	if (!atcphy_keep2_d_mine(atcphy))
 		return;
-	ps = ioremap_np(KEEP2_D_PS_USB, 4);
+	ps = ioremap_np(KEEP2_D_PS_USB(atcphy_atc_index(atcphy)), 4);
 	if (!ps)
 		return;
 	v = readl(ps);
@@ -3376,7 +3401,7 @@ static void atcphy_keep2_d_raise(struct apple_atcphy *atcphy)
 		writel(base | 0xf | BIT(28), ps);
 		cur = readl(ps);
 	}
-	dev_info(atcphy->dev, "keep2: D: atc2_usb at the wake: %#x -> %#x (%d)\n", v, cur, ret);
+	dev_info(atcphy->dev, "keep2: D: atc%d_usb at the wake: %#x -> %#x (%d)\n", atcphy_atc_index(atcphy), v, cur, ret);
 	iounmap(ps);
 }
 
@@ -3415,8 +3440,14 @@ static void atcphy_keep2_mac_power_off(struct apple_atcphy *atcphy)
 }
 
 #define KEEP2_D_NDARTS 2
-static const char * const keep2_d_darts[KEEP2_D_NDARTS] = { "f02f00000.iommu", "f02f80000.iommu" };
-static bool keep2_d_held[KEEP2_D_NDARTS];
+
+/* the port's two dwc3 DARTs: dwc3_N_dart_0/1 at 0x702f00000/0x702f80000 + N * 0x400000000 */
+static struct device *atcphy_keep2_d_find_dart(struct apple_atcphy *atcphy, int i, char *name, size_t len)
+{
+	snprintf(name, len, "%llx.iommu",
+		 ((7ULL + 4 * atcphy_atc_index(atcphy)) << 32) | (i ? 0x02f80000 : 0x02f00000));
+	return bus_find_device_by_name(&platform_bus_type, NULL, name);
+}
 
 /*
  * Arm D, the port's two dwc3 DARTs (bench 12-01 ka3-ka6, aurora d9b438c4ca41 for T8140; not
@@ -3434,21 +3465,23 @@ static void atcphy_keep2_d_dart(struct apple_atcphy *atcphy, bool hold, bool los
 	for (i = 0; i < KEEP2_D_NDARTS; i++) {
 		struct device *dart;
 
-		if (!hold && !keep2_d_held[i])
+		char name[32];
+
+		if (!hold && !atcphy->keep2_d_held[i])
 			continue;
-		dart = bus_find_device_by_name(&platform_bus_type, NULL, keep2_d_darts[i]);
+		dart = atcphy_keep2_d_find_dart(atcphy, i, name, sizeof(name));
 		if (!dart) {
-			dev_warn(atcphy->dev, "keep2: D: %s not found\n", keep2_d_darts[i]);
+			dev_warn(atcphy->dev, "keep2: D: %s not found\n", name);
 			continue;
 		}
 		if (hold) {
 			ret = apple_dart_sleep_hold(dart);
-			keep2_d_held[i] = !ret;
-			dev_info(atcphy->dev, "keep2: D: %s held for the sleep (%d)\n", keep2_d_darts[i], ret);
+			atcphy->keep2_d_held[i] = !ret;
+			dev_info(atcphy->dev, "keep2: D: %s held for the sleep (%d)\n", name, ret);
 		} else {
 			apple_dart_sleep_restore_lost(dart, lost);
-			keep2_d_held[i] = false;
-			dev_info(atcphy->dev, "keep2: D: %s %s after D0\n", keep2_d_darts[i],
+			atcphy->keep2_d_held[i] = false;
+			dev_info(atcphy->dev, "keep2: D: %s %s after D0\n", name,
 				 lost ? "written back" : "released");
 		}
 		put_device(dart);
@@ -3965,29 +3998,28 @@ static void atcphy_ps_probe(struct device *dev, const char *when, bool clear_aon
  * after it is raised (the first arm D lowered it at suspend_late: the DART save read a gated page,
  * 11-29 14:41, no wake).
  */
-static struct device_link *keep2_d_links[ARRAY_SIZE(keep2_d_darts)];
-
 static void atcphy_keep2_d_link(struct apple_atcphy *atcphy, bool on)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(keep2_d_darts); i++) {
+	for (i = 0; i < KEEP2_D_NDARTS; i++) {
 		struct device *dart;
+		char name[32];
 
 		if (!on) {
-			if (keep2_d_links[i])
-				device_link_del(keep2_d_links[i]);
-			keep2_d_links[i] = NULL;
+			if (atcphy->keep2_d_links[i])
+				device_link_del(atcphy->keep2_d_links[i]);
+			atcphy->keep2_d_links[i] = NULL;
 			continue;
 		}
-		dart = bus_find_device_by_name(&platform_bus_type, NULL, keep2_d_darts[i]);
+		dart = atcphy_keep2_d_find_dart(atcphy, i, name, sizeof(name));
 		if (!dart) {
-			dev_warn(atcphy->dev, "keep2: D: %s not found\n", keep2_d_darts[i]);
+			dev_warn(atcphy->dev, "keep2: D: %s not found\n", name);
 			continue;
 		}
-		keep2_d_links[i] = device_link_add(dart, atcphy->dev, DL_FLAG_STATELESS);
+		atcphy->keep2_d_links[i] = device_link_add(dart, atcphy->dev, DL_FLAG_STATELESS);
 		dev_info(atcphy->dev, "keep2: D: %s ordered after the PHY for the sleep (%s)\n",
-			 keep2_d_darts[i], keep2_d_links[i] ? "linked" : "link failed");
+			 name, atcphy->keep2_d_links[i] ? "linked" : "link failed");
 		put_device(dart);
 	}
 }

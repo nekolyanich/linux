@@ -16,6 +16,9 @@
 #include <linux/reset.h>
 #include <linux/phy/phy.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
+#include <linux/pm_domain.h>
+#include <linux/device/faux.h>
 
 #include "glue.h"
 #include "io.h"
@@ -109,6 +112,12 @@ struct dwc3_apple {
 	enum dwc3_apple_state sleep_state;
 	bool sleep_stopped;
 	bool sleep_wakeup;
+	/* the stop and the start run outside the PM notifier chain (see dwc3_apple_pm_notify) */
+	struct workqueue_struct *sleep_wq;
+	struct work_struct sleep_stop_work;
+	struct work_struct sleep_start_work;
+	int sleep_stop_ret;
+	struct faux_device *sleep_fdev;
 
 	/* keep2: the arms armed for this sleep, and the globals saved before xHCI's CSS */
 	unsigned int keep2_bits;
@@ -461,41 +470,99 @@ static bool sleep_stop;
 module_param(sleep_stop, bool, 0444);
 MODULE_PARM_DESC(sleep_stop, "Stop the controller for a suspend to RAM and start it again after (with phy-apple-atc s2r_assume_cut)");
 
-static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
+/*
+ * Not inside the PM notifier chain: removing the xHCI there takes its devices with it, and a
+ * driver that unregisters a PM notifier when closed (r8152, per open since 2016) then takes the
+ * chain's rwsem for write under the same task's read: the entry deadlocks, with rtnl held
+ * (tanabota m2pro-73-dp-s2r.md 12-05 13:25). The notifier queues the stop; a faux device under
+ * a PM domain, registered before any xHCI child, waits for it in its .prepare (after the chain
+ * and the freezer, before the children's prepare) and refuses the sleep if it failed. The start
+ * after the sleep is queued behind it on the same ordered queue, never waited for in the chain.
+ */
+static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 {
-	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_nb);
+	struct dwc3_apple *appledwc = container_of(work, struct dwc3_apple, sleep_stop_work);
 	struct device *dev = appledwc->dev;
 	int ret;
 
 	guard(mutex)(&appledwc->lock);
+	appledwc->sleep_stop_ret = 0;
+	appledwc->sleep_state = appledwc->state;
+	if (appledwc->state != DWC3_APPLE_HOST && appledwc->state != DWC3_APPLE_DEVICE)
+		return;
+	ret = dwc3_apple_exit(appledwc);
+	if (ret) {
+		dev_err(dev, "refusing the sleep: the controller didn't stop: %d\n", ret);
+		appledwc->sleep_stop_ret = ret;
+		return;
+	}
+	/* A wakeup path would keep the domain on, and it's going away. */
+	appledwc->sleep_wakeup = device_may_wakeup(dev);
+	device_set_wakeup_enable(dev, false);
+	appledwc->sleep_stopped = true;
+}
+
+static void dwc3_apple_sleep_start_work(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(work, struct dwc3_apple, sleep_start_work);
+	struct device *dev = appledwc->dev;
+	int ret;
+
+	guard(mutex)(&appledwc->lock);
+	if (!appledwc->sleep_stopped)
+		return;
+	appledwc->sleep_stopped = false;
+	device_set_wakeup_enable(dev, appledwc->sleep_wakeup);
+	/* A role change during the sleep went through the role switch already. */
+	if (appledwc->state != DWC3_APPLE_NO_CABLE)
+		return;
+	ret = dwc3_apple_init(appledwc, appledwc->sleep_state);
+	if (ret)
+		dev_err(dev, "Failed to start after sleep, err=%d\n", ret);
+}
+
+static int dwc3_apple_sleep_prepare(struct device *fdev)
+{
+	struct dwc3_apple *appledwc = dev_get_drvdata(fdev);
+
+	if (!appledwc)
+		return 0;
+	flush_work(&appledwc->sleep_stop_work);
+	return appledwc->sleep_stop_ret;
+}
+
+static struct dev_pm_domain dwc3_apple_sleep_pmd = {
+	.ops = { .prepare = dwc3_apple_sleep_prepare },
+};
+
+/* Set while the faux device is unbound: a bound device can't change its domain */
+static int dwc3_apple_sleep_fdev_probe(struct faux_device *fdev)
+{
+	dev_pm_domain_set(&fdev->dev, &dwc3_apple_sleep_pmd);
+	return 0;
+}
+
+static const struct faux_device_ops dwc3_apple_sleep_fdev_ops = {
+	.probe = dwc3_apple_sleep_fdev_probe,
+};
+
+static void dwc3_apple_sleep_fdev_destroy(void *data)
+{
+	faux_device_destroy(data);
+}
+
+static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
+{
+	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_nb);
+
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 		if (pm_suspend_default_s2idle())
 			break;
-		appledwc->sleep_state = appledwc->state;
-		if (appledwc->state != DWC3_APPLE_HOST && appledwc->state != DWC3_APPLE_DEVICE)
-			break;
-		ret = dwc3_apple_exit(appledwc);
-		if (ret) {
-			dev_err(dev, "refusing the sleep: the controller didn't stop: %d\n", ret);
-			return notifier_from_errno(ret);
-		}
-		/* A wakeup path would keep the domain on, and it's going away. */
-		appledwc->sleep_wakeup = device_may_wakeup(dev);
-		device_set_wakeup_enable(dev, false);
-		appledwc->sleep_stopped = true;
+		queue_work(appledwc->sleep_wq, &appledwc->sleep_stop_work);
 		break;
 	case PM_POST_SUSPEND:
-		if (!appledwc->sleep_stopped)
-			break;
-		appledwc->sleep_stopped = false;
-		device_set_wakeup_enable(dev, appledwc->sleep_wakeup);
-		/* A role change during the sleep went through the role switch already. */
-		if (appledwc->state != DWC3_APPLE_NO_CABLE)
-			break;
-		ret = dwc3_apple_init(appledwc, appledwc->sleep_state);
-		if (ret)
-			dev_err(dev, "Failed to start after sleep, err=%d\n", ret);
+		queue_work(appledwc->sleep_wq, &appledwc->sleep_start_work);
 		break;
 	default:
 		break;
@@ -810,6 +877,19 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	appledwc->state = DWC3_APPLE_PROBE_PENDING;
 
 	if (sleep_stop) {
+		appledwc->sleep_wq = devm_alloc_ordered_workqueue(dev, "%s-sleep", 0, dev_name(dev));
+		if (!appledwc->sleep_wq)
+			return -ENOMEM;
+		INIT_WORK(&appledwc->sleep_stop_work, dwc3_apple_sleep_stop_work);
+		INIT_WORK(&appledwc->sleep_start_work, dwc3_apple_sleep_start_work);
+		appledwc->sleep_fdev = faux_device_create(dev_name(dev), NULL, &dwc3_apple_sleep_fdev_ops);
+		if (!appledwc->sleep_fdev)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, dwc3_apple_sleep_fdev_destroy,
+					       appledwc->sleep_fdev);
+		if (ret)
+			return ret;
+		dev_set_drvdata(&appledwc->sleep_fdev->dev, appledwc);
 		appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;
 		ret = register_pm_notifier(&appledwc->pm_nb);
 		if (ret)

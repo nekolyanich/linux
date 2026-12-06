@@ -29,6 +29,7 @@
 #include <linux/spinlock.h>
 #include <linux/spmi.h>
 #include <linux/suspend.h>
+#include <linux/tracepoint.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/boot-crumb.h>
 #include <asm/virt.h>
@@ -644,6 +645,191 @@ bool apple_spmi_boot_crumb_on(void)
 }
 EXPORT_SYMBOL_GPL(apple_spmi_boot_crumb_on);
 
+/*
+ * Per-device crumbs (pm_crumb=1, runtime): every device callback of dpm_suspend and dpm_resume
+ * writes the next value of pm_crumb_vals[] before it runs, counted from dpm_prepare's start and
+ * skipping the first pm_crumb_skip; 0x36 after dpm_suspend (in pm_test's wait or the late
+ * phases), 0x37 after dpm_resume (in dpm_complete). The map (index, value, device, ops) is
+ * printed at dpm_complete's end; with pm_async=0 the order repeats, so a good sleep's map
+ * names the device of a hang's value. The write is the atomic one below: tracepoint probes
+ * run with preemption off. Values skip the other crumbs: 0x31-0x37, 0x40-0x4f, 0x66-0x7f,
+ * 0xd0-0xed.
+ */
+static bool pm_crumb;
+module_param(pm_crumb, bool, 0644);
+MODULE_PARM_DESC(pm_crumb, "native: a PMU boot_stage crumb per device callback of dpm_suspend/dpm_resume (with boot_crumb)");
+static unsigned int pm_crumb_skip;
+module_param(pm_crumb_skip, uint, 0644);
+MODULE_PARM_DESC(pm_crumb_skip, "pm_crumb: callbacks not crumbed before the first value");
+
+#define PMC_WAIT	0x36
+#define PMC_COMPLETE	0x37
+#define PMC_MAP		320
+
+static u8 pmc_vals[256];
+static unsigned int pmc_nvals;
+static unsigned int pmc_phase, pmc_idx;
+static struct {
+	char dev[40];
+	const char *ops;
+	s16 val;	/* -1: skipped, else the value */
+	s8 ret;
+} pmc_map[PMC_MAP];
+
+static bool pmc_val_free(unsigned int v)
+{
+	return !(v == 0 || v == 0xff || (v >= 0x31 && v <= 0x37) ||
+		 (v >= 0x40 && v <= 0x4f) || (v >= 0x66 && v <= 0x7f) ||
+		 (v >= 0xd0 && v <= 0xed));
+}
+
+/* boot_stage from atomic context: no waiting on the lock or the rx completion */
+static int apple_spmi_crumb_write_atomic(u8 stage)
+{
+	struct apple_spmi *spmi;
+	u32 status, reply;
+	int ret;
+
+	if (!crumb_ctrl)
+		return -ENODEV;
+	spmi = spmi_controller_get_drvdata(crumb_ctrl);
+	if (!mutex_trylock(&spmi->fifo_lock))
+		return -EBUSY;
+	if (spmi->prev_fail) {
+		ret = -EIO;
+		goto out;
+	}
+	reinit_completion(&spmi->fifo_rx);
+	writel(apple_spmi_pack_cmd(SPMI_CMD_EXT_WRITEL, crumb_sid, APPLE_PMU_BOOT_STAGE),
+	       spmi->regs + spmi->hw->command);
+	writel(stage, spmi->regs + spmi->hw->command);
+	ret = readl_poll_timeout_atomic(spmi->regs + spmi->hw->status, status,
+					!(status & spmi->hw->rx_empty), 1, 2000);
+	if (ret) {
+		spmi->prev_fail = true;
+		goto out;
+	}
+	reply = readl(spmi->regs + spmi->hw->reply);
+	if (FIELD_GET(SPMI_REPLY_CMD, reply) != SPMI_CMD_EXT_WRITEL ||
+	    FIELD_GET(SPMI_REPLY_SLAVE_ID, reply) != crumb_sid ||
+	    !FIELD_GET(SPMI_REPLY_ACK, reply)) {
+		spmi->prev_fail = true;
+		ret = -EIO;
+	}
+	if (!(readl(spmi->regs + spmi->hw->status) & spmi->hw->rx_empty))
+		spmi->prev_fail = true;
+out:
+	mutex_unlock(&spmi->fifo_lock);
+	return ret;
+}
+
+static void pmc_cb_start(void *data, struct device *dev, const char *pm_ops, int event)
+{
+	unsigned int i, n;
+	int ret = 0;
+	s16 val = -1;
+
+	if (!pm_crumb || !pmc_phase || !apple_spmi_boot_crumb_on())
+		return;
+	i = pmc_idx++;
+	if (i >= pm_crumb_skip) {
+		n = i - pm_crumb_skip;
+		val = pmc_vals[min(n, pmc_nvals - 1)];
+		ret = apple_spmi_crumb_write_atomic(val);
+	}
+	if (i < PMC_MAP) {
+		strscpy(pmc_map[i].dev, dev_name(dev), sizeof(pmc_map[i].dev));
+		pmc_map[i].ops = pmc_phase == 1 ? "suspend" : "resume";
+		pmc_map[i].val = val;
+		pmc_map[i].ret = ret;
+	}
+}
+
+static void pmc_suspend_resume(void *data, const char *action, int val, bool start)
+{
+	unsigned int i;
+
+	if (!pm_crumb || !apple_spmi_boot_crumb_on())
+		return;
+	if (!strcmp(action, "dpm_prepare") && start) {
+		pmc_idx = 0;
+	} else if (!strcmp(action, "dpm_suspend")) {
+		pmc_phase = start ? 1 : 0;
+		if (!start)
+			apple_spmi_crumb_write_atomic(PMC_WAIT);
+	} else if (!strcmp(action, "dpm_resume")) {
+		pmc_phase = start ? 2 : 0;
+		if (!start)
+			apple_spmi_crumb_write_atomic(PMC_COMPLETE);
+	} else if (!strcmp(action, "dpm_complete") && !start) {
+		pr_info("apple-spmi: pm_crumb map: %u callbacks, skip %u\n", pmc_idx, pm_crumb_skip);
+		for (i = 0; i < min(pmc_idx, (unsigned int)PMC_MAP); i++) {
+			if (pmc_map[i].val < 0)
+				pr_info("apple-spmi: pm_crumb %3u --   %-7s %s\n", i,
+					pmc_map[i].ops, pmc_map[i].dev);
+			else
+				pr_info("apple-spmi: pm_crumb %3u 0x%02x %-7s %s ret %d\n", i,
+					pmc_map[i].val, pmc_map[i].ops, pmc_map[i].dev,
+					pmc_map[i].ret);
+		}
+	}
+}
+
+struct pmc_tp {
+	const char *name;
+	void *probe;
+	struct tracepoint *tp;
+};
+
+static struct pmc_tp pmc_tps[] = {
+	{ "device_pm_callback_start", pmc_cb_start },
+	{ "suspend_resume", pmc_suspend_resume },
+};
+
+static void pmc_find_tp(struct tracepoint *tp, void *priv)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pmc_tps); i++)
+		if (!strcmp(tp->name, pmc_tps[i].name))
+			pmc_tps[i].tp = tp;
+}
+
+static void apple_spmi_pmc_unregister(void *unused)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pmc_tps); i++)
+		if (pmc_tps[i].tp)
+			tracepoint_probe_unregister(pmc_tps[i].tp, pmc_tps[i].probe, NULL);
+	tracepoint_synchronize_unregister();
+}
+
+static int apple_spmi_pmc_register(struct device *dev)
+{
+	unsigned int i, v;
+	int ret;
+
+	if (!apple_spmi_boot_crumb_on() || !crumb_ctrl)
+		return 0;
+	for (v = 0, pmc_nvals = 0; v < 256; v++)
+		if (pmc_val_free(v))
+			pmc_vals[pmc_nvals++] = v;
+	for_each_kernel_tracepoint(pmc_find_tp, NULL);
+	for (i = 0; i < ARRAY_SIZE(pmc_tps); i++) {
+		if (!pmc_tps[i].tp) {
+			dev_warn(dev, "pm_crumb: no tracepoint %s\n", pmc_tps[i].name);
+			continue;
+		}
+		ret = tracepoint_probe_register(pmc_tps[i].tp, pmc_tps[i].probe, NULL);
+		if (ret)
+			dev_warn(dev, "pm_crumb: %s: %d\n", pmc_tps[i].name, ret);
+	}
+	dev_info(dev, "pm_crumb: %u values, 0x%02x..0x%02x\n", pmc_nvals, pmc_vals[0],
+		 pmc_vals[pmc_nvals - 1]);
+	return devm_add_action_or_reset(dev, apple_spmi_pmc_unregister, NULL);
+}
+
 /* Write-only, the test-initrd's witness: 0x31..0x3f only */
 static int apple_spmi_pmu_stage_set(const char *val, const struct kernel_param *kp)
 {
@@ -746,6 +932,9 @@ static int apple_spmi_probe(struct platform_device *pdev)
 
 	apple_spmi_crumb_find(ctrl, pdev->dev.of_node);
 	apple_spmi_boot_crumb(0x34);
+	ret = apple_spmi_pmc_register(&pdev->dev);
+	if (ret)
+		return ret;
 
 	return 0;
 }

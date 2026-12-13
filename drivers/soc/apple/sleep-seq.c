@@ -1052,12 +1052,35 @@ static void aseq_deep_request(bool last_of_cluster, bool boot)
 	write_sysreg_s(v | CYC_OVRD_DEEP, SYS_IMP_APL_CYC_OVRD);
 }
 
+static void aseq_wfi_crumb(u8 c);
+
+/*
+ * hybrid bits 28+29+30 (the entry-crumbs entry): cpu0's bounces through its last WFI, as crumbs. 0x65 at the
+ * first return, 0x7b once it has kept returning for 100 ms (a WFI that never powers down: a wake source not acked).
+ * 0x64 left in place = the WFI never returned. Diagnostic only, no change to what the loop does.
+ */
 static void __noreturn aseq_last_wfi(void)
 {
+	bool boot = raw_smp_processor_id() == 0;
+	u64 t0 = 0;
+	int stage = 0;
+
 	while (true) {
 		dsb(sy);
 		isb();
 		wfi();
+		if (boot && stage < 2) {
+			u64 now = __arch_counter_get_cntpct();
+
+			if (!stage) {
+				t0 = now;
+				stage = 1;
+				aseq_wfi_crumb(0x65);
+			} else if (now - t0 > arch_timer_get_cntfrq() / 10) {
+				stage = 2;
+				aseq_wfi_crumb(0x7b);
+			}
+		}
 		write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
 		/* A bounce through the WFI (a latched timer, IPI or PMI): quiet it again, per the quench bits */
 		aseq_quench(raw_smp_processor_id() == 0);
@@ -1751,6 +1774,16 @@ static void aseq_crumb(struct apple_sleep_seq *s, u64 val, u32 extra_bit)
 	else if (val == 0x62 && smc_crumb)
 		c = 0xa0 | (READ_ONCE(aseq_smc_bits) & 0x1f);
 	aseq_crumb_raw(s, c, extra_bit);
+}
+
+/* hybrid bits 28+29+30: a crumb from cpu0's last WFI loop (aseq_last_wfi) */
+static void aseq_wfi_crumb(u8 c)
+{
+	struct apple_sleep_seq *s = READ_ONCE(apple_sleep_seq);
+	u32 h = READ_ONCE(hybrid);
+
+	if (s && (h & (ASEQ_HYBRID_ENTRY2 | BIT(29) | BIT(30))) == (ASEQ_HYBRID_ENTRY2 | BIT(29) | BIT(30)))
+		aseq_crumb_raw(s, c, 0);
 }
 
 /* hybrid bit 30: crumb 0x64, right before cpu0's CYC_OVRD write (the last AP instruction before the WFI) */

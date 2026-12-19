@@ -742,6 +742,8 @@ struct apple_atcphy {
 	void __iomem *drd5;
 	/* s2r_assume_cut: from PM_SUSPEND_PREPARE to PM_POST_SUSPEND, keep the mode (see usb3_power_off) */
 	bool sleep_keep_mode;
+	/* usb3_power_off kept the mode for a sleep; PM_POST_SUSPEND sets it again unless a cut was restored */
+	bool sleep_kept_off;
 	struct notifier_block pm_nb;
 	/*
 	 * bench keep2 (dwc3_apple.keep2): the arms dwc3-apple asked for this sleep, the arms the
@@ -2696,8 +2698,10 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	 * after the cut (or it was kept), so dwc3's restart finds USB3 or USB4 again,
 	 * and a USB4 link and its tunnels aren't taken down for the sleep (rv-crossbar).
 	 */
-	if (atcphy->sleep_keep_mode)
+	if (atcphy->sleep_keep_mode) {
+		atcphy->sleep_kept_off = atcphy->mode != APPLE_ATCPHY_MODE_OFF;
 		return 0;
+	}
 
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
@@ -3208,10 +3212,27 @@ static int atcphy_pm_notify(struct notifier_block *nb, unsigned long action, voi
 	struct apple_atcphy *atcphy = container_of(nb, struct apple_atcphy, pm_nb);
 
 	guard(mutex)(&atcphy->lock);
-	if (action == PM_SUSPEND_PREPARE && !pm_suspend_default_s2idle())
+	if (action == PM_SUSPEND_PREPARE && !pm_suspend_default_s2idle()) {
 		atcphy->sleep_keep_mode = true;
-	else if (action == PM_POST_SUSPEND)
+	} else if (action == PM_POST_SUSPEND) {
 		atcphy->sleep_keep_mode = false;
+		/*
+		 * A sleep refused before suspend_late (MTP's .prepare, 12-16 and 12-19 on NixOS) cut
+		 * nothing and resume_early restored nothing: the PHY kept its mode under dwc3's stop and
+		 * reset, and dwc3's restart over it failed its xHCI reset (-110) until a replug set the
+		 * mode again. Do what the replug does, before dwc3's restart (this notifier runs first).
+		 */
+		if (atcphy->sleep_kept_off && atcphy->mode != APPLE_ATCPHY_MODE_OFF) {
+			enum atcphy_mode mode = atcphy->mode;
+			int ret;
+
+			atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+			ret = atcphy_configure(atcphy, mode);
+			dev_info(atcphy->dev, "s2r: no cut restored, mode %d set again for dwc3's restart: %d\n",
+				 mode, ret);
+		}
+		atcphy->sleep_kept_off = false;
+	}
 	return NOTIFY_DONE;
 }
 
@@ -3834,6 +3855,7 @@ static int atcphy_resume_early(struct device *dev)
 		return 0;
 	}
 restore:
+	atcphy->sleep_kept_off = false;
 	mode = atcphy->mode;
 	atcphy_regdump(atcphy, "wake, before the restore");
 

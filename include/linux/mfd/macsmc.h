@@ -8,6 +8,7 @@
 #ifndef _LINUX_MFD_MACSMC_H
 #define _LINUX_MFD_MACSMC_H
 
+#include <linux/notifier.h>
 #include <linux/soc/apple/rtkit.h>
 
 /**
@@ -135,6 +136,8 @@ struct apple_smc {
 	bool ap_notified;
 	bool sleep_seq;
 	bool sleep_warned;
+	/* PM_POST_SUSPEND: a refusal's rollback when no .complete came */
+	struct notifier_block pm_nb;
 	/* WKTP exists and is writable: a full wake writes it 0 (aurora ae550867) */
 	bool has_wktp;
 	/* Bench: the last sleep commit's slpa and AP idle notice results */

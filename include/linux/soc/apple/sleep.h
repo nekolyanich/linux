@@ -159,6 +159,8 @@ bool apple_sleep_bench_aop_macos_order(void);
 u32 apple_sleep_bench_hybrid(void);
 /* The SMC's driver, after waka at the wake: true and pmVC's value to write again (smc_notify bit 3) */
 bool apple_sleep_bench_pmvc_wake(u32 *value);
+/* The SMC's driver, on a sleep refused after slpw: true, once, and the pmVC value to write if .begin wrote one */
+bool apple_sleep_pmvc_refused(u32 *value);
 /* smc_notify as set, 0 without the sequencer: the SMC driver's wake-time switches are bits 5-7 */
 unsigned int apple_sleep_bench_smc_wake_bits(void);
 /* apple_sleep.smc_probe: one read-only line of VR3l, MEPS and the PMU's 0x200/0x1300/0x2505, tagged; @polled as the SMC's reads are */
@@ -355,6 +357,11 @@ static inline unsigned int apple_sleep_bench_smc_wake_bits(void)
 }
 
 static inline bool apple_sleep_bench_pmvc_wake(u32 *value)
+{
+	return false;
+}
+
+static inline bool apple_sleep_pmvc_refused(u32 *value)
 {
 	return false;
 }

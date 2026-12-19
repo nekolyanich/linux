@@ -462,6 +462,9 @@ static void apple_smc_disable_notifications(void *data)
 	apple_smc_write_flag(smc, SMC_KEY(NTAP), false);
 }
 
+static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
+static void apple_smc_pm_unregister(void *data);
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -525,6 +528,14 @@ static int apple_smc_probe(struct platform_device *pdev)
 	smc->key_count = be32_to_cpu(count);
 
 	apple_smc_probe_wktp(smc);
+
+	smc->pm_nb.notifier_call = apple_smc_pm_notify;
+	ret = register_pm_notifier(&smc->pm_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, apple_smc_pm_unregister, smc);
+	if (ret)
+		return ret;
 
 	/* Enable notifications */
 	apple_smc_write_flag(smc, SMC_KEY(NTAP), true);
@@ -756,18 +767,54 @@ static void apple_smc_sleep_wake(struct apple_smc *smc)
 	}
 }
 
+/* A sleep refused after the warning: tell it the AP stays awake, and pmVC back if .begin wrote it */
+static void apple_smc_sleep_refused(struct apple_smc *smc)
+{
+	u32 pmvc;
+	int ret;
+
+	apple_smc_write_mbse(smc, SMC_KEY(waka));
+	smc->sleep_warned = false;
+	if (apple_sleep_pmvc_refused(&pmvc)) {
+		ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), pmvc);
+		dev_info(smc->dev, "pmVC <- %#x after a refused sleep: %d\n", pmvc, ret);
+	}
+}
+
 static void apple_smc_complete(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
 	smc->sleep_seq = false;
-	if (smc->sleep_warned) {
-		/* A sleep refused after the warning: tell it the AP stays awake */
-		apple_smc_write_mbse(smc, SMC_KEY(waka));
-		smc->sleep_warned = false;
-	}
+	if (smc->sleep_warned)
+		apple_smc_sleep_refused(smc);
 	if (smc->has_wktp && !pm_dark_wake())
 		apple_smc_write_full_wake(smc);
+}
+
+/*
+ * A device listed before the SMC refusing its .prepare: the PM core calls no .complete for
+ * the SMC, so the refusal's rollback is done here (aurora's PM_POST_SUSPEND fallback, by function).
+ */
+static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_smc *smc = container_of(nb, struct apple_smc, pm_nb);
+
+	if (action != PM_POST_SUSPEND || !smc->sleep_warned)
+		return NOTIFY_DONE;
+	dev_info(smc->dev, "a sleep refused before the SMC's .prepare: rolling back the warning\n");
+	smc->sleep_seq = false;
+	apple_smc_sleep_refused(smc);
+	if (smc->has_wktp)
+		apple_smc_write_full_wake(smc);
+	return NOTIFY_DONE;
+}
+
+static void apple_smc_pm_unregister(void *data)
+{
+	struct apple_smc *smc = data;
+
+	unregister_pm_notifier(&smc->pm_nb);
 }
 
 static int apple_smc_resume_noirq(struct device *dev)

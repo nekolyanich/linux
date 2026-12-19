@@ -736,6 +736,16 @@ module_param(pmvc_wake, uint, 0644);
 MODULE_PARM_DESC(pmvc_wake, "pmVC's value written at the wake (smc_notify bit 3); 0xffffffff = apple_sleep.pmvc");
 
 /*
+ * A sleep refused after .begin wrote pmVC (12-16: the MTP refused .prepare): the wake that would write it again never
+ * comes, so the SMC's .complete writes it. 0: nothing (as before); 1: the wake's value, as macOS writes it at every
+ * wake; 2: 0 (aurora 3003df463e83). macOS never refuses after slpw, so neither is checked against a macOS trace.
+ */
+static uint refused_pmvc = 1;
+module_param(refused_pmvc, uint, 0644);
+MODULE_PARM_DESC(refused_pmvc, "pmVC after a sleep refused once .begin wrote it: 0 nothing, 1 the wake's value (default), 2 zero");
+static bool aseq_pmvc_written;
+
+/*
  * pd647-660: at macOS's commit GPIO (0xff) and SIO_CPU (0xf0002ff) are on, PMS and
  * DEBUG_SWITCH hold PS_MIN f (0x1f0f00ff); in Linux GPIO and SIO_CPU are off, PS_MIN 0.
  * Bit 0 GPIO, bit 1 SIO_CPU, bit 2 PMS and DEBUG_SWITCH, each set at macOS's C12.
@@ -2736,6 +2746,7 @@ static int aseq_smc_warn(struct apple_sleep_seq *s)
 		return -ENODEV;
 	}
 	aseq_smc_bits = 0;
+	WRITE_ONCE(aseq_pmvc_written, false);
 	ret = apple_smc_sleep_seq_warn(smc);
 	if (ret)
 		return ret;
@@ -2753,6 +2764,7 @@ static int aseq_smc_warn(struct apple_sleep_seq *s)
 		if (ret)
 			return ret;
 		aseq_smc_bits |= BIT(1);
+		WRITE_ONCE(aseq_pmvc_written, true);
 		apple_spmi_boot_crumb(ASEQ_CRUMB_PMVC);
 	}
 	if (smc_notify & SEQ_SMC_WKTP) {
@@ -3531,6 +3543,19 @@ bool apple_sleep_bench_pmvc_wake(u32 *value)
 	return true;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_bench_pmvc_wake);
+
+/* For the SMC's driver, on a sleep refused after slpw: true, once, and pmVC's value if .begin wrote it */
+bool apple_sleep_pmvc_refused(u32 *value)
+{
+	uint mode = READ_ONCE(refused_pmvc);
+
+	if (!READ_ONCE(apple_sleep_seq) || !xchg(&aseq_pmvc_written, false) || !mode)
+		return false;
+	*value = mode == 2 ? 0 : (pmvc_wake != U32_MAX ? pmvc_wake : pmvc);
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pmvc_refused);
 
 static int aseq_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {

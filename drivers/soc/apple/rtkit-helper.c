@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -134,10 +135,23 @@ static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *helper)
  * macOS tells this coprocessor first of all. Told before any driver stops its own,
  * an unanswered notice refuses a sleep that has stopped nothing yet.
  */
+/* Bench: refuse this many firmware-driven sleeps at .prepare, nothing sent (12-16's MTP -ETIME) */
+static unsigned int refuse_prepare;
+module_param(refuse_prepare, uint, 0644);
+MODULE_PARM_DESC(refuse_prepare, "bench: refuse the next N firmware-driven sleeps at .prepare with -ETIME, nothing sent");
+
 static int __maybe_unused apple_rtkit_helper_prepare(struct device *dev)
 {
+	unsigned int n;
+
 	if (!pm_suspend_via_firmware())
 		return 0;
+	n = READ_ONCE(refuse_prepare);
+	if (n) {
+		WRITE_ONCE(refuse_prepare, n - 1);
+		dev_warn(dev, "bench: .prepare refused (refuse_prepare, %u left), nothing sent\n", n - 1);
+		return -ETIME;
+	}
 	return apple_rtkit_helper_ap_idle(dev_get_drvdata(dev));
 }
 

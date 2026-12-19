@@ -1234,9 +1234,12 @@ static void atcphy_configure_pipehandler_usb3_host_t8122(struct apple_atcphy *at
 
 static void atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *atcphy)
 {
+	bool failed = false;
 	int ret;
 	u32 reg;
 
+	/* A host start over an uncut PHY (a refused sleep) finds CLK_EN | BIST_EN still set: no edge (aurora #6187) */
+	writel(0, atcphy->regs.core + ACIOPHY_TOP_BIST_CIOPHY_CFG1);
 	core_set32(atcphy, ACIOPHY_TOP_BIST_PHY_CFG0,
 		   ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N);
 	core_set32(atcphy, ACIOPHY_TOP_BIST_OV_CFG, ACIOPHY_TOP_BIST_OV_CFG_LN0_RESET_N_OV);
@@ -1265,24 +1268,39 @@ static void atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *at
 
 	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_TOP_PHY_STAT, reg,
 				 (reg & ACIOPHY_TOP_PHY_STAT_LN0_UNK0), 10, 10000);
-	if (ret)
+	if (ret) {
 		dev_warn(atcphy->dev,
 			 "timed out waiting for ACIOPHY_TOP_PHY_STAT_LN0_UNK0\n");
+		failed = true;
+	}
 
 	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_TOP_PHY_STAT, reg,
 				 !(reg & ACIOPHY_TOP_PHY_STAT_LN0_UNK23), 10, 10000);
-	if (ret)
+	if (ret) {
 		dev_warn(atcphy->dev,
 			 "timed out waiting for ACIOPHY_TOP_PHY_STAT_LN0_UNK23\n");
+		failed = true;
+	}
 
-	atcphy_clear_nonselected_phy_reset(atcphy);
+	core_set32(atcphy, ACIOPHY_TOP_BIST_READ_CTRL,
+		   ACIOPHY_TOP_BIST_READ_CTRL_LN0_PHY_STATUS_RE);
+	core_clear32(atcphy, ACIOPHY_TOP_BIST_READ_CTRL,
+		     ACIOPHY_TOP_BIST_READ_CTRL_LN0_PHY_STATUS_RE);
 
-	/* More BIST stuff (?) */
+	if (!failed)
+		atcphy_clear_nonselected_phy_reset(atcphy);
+
+	/* Release the overrides and finish the strobe, leaving the BIST state clean for the next start */
 	writel(0, atcphy->regs.core + ACIOPHY_TOP_BIST_OV_CFG);
 	core_set32(atcphy, ACIOPHY_TOP_BIST_CIOPHY_CFG1,
 		   ACIOPHY_TOP_BIST_CIOPHY_CFG1_CLK_EN);
 	core_set32(atcphy, ACIOPHY_TOP_BIST_CIOPHY_CFG1,
 		   ACIOPHY_TOP_BIST_CIOPHY_CFG1_BIST_EN);
+	writel(0, atcphy->regs.core + ACIOPHY_TOP_BIST_CIOPHY_CFG1);
+	core_clear32(atcphy, ACIOPHY_TOP_BIST_PHY_CFG0,
+		     ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N);
+	core_clear32(atcphy, ACIOPHY_TOP_BIST_PHY_CFG1,
+		     ACIOPHY_TOP_BIST_PHY_CFG1_LN0_PWR_DOWN);
 }
 
 static void atcphy_pipehandler_set_mux(struct apple_atcphy *atcphy, u32 data, u32 clk)

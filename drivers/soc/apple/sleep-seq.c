@@ -400,6 +400,8 @@ struct apple_sleep_seq {
 	u64 cnt_begin;
 	/* The SLC's enable word as .begin read it on cpu0 */
 	u32 slc_enable;
+	/* t6020: the SLC planes on at .begin (bit 4*mcc + plane), for the wake */
+	u16 slc_on;
 	/* What the SEP's staged SLEEP returned, when sent */
 	int sep_ret;
 	/* The gate that refused, if one did (its step), and why (SEQ_GATE_*) */
@@ -2689,13 +2691,18 @@ static void aseq_report_plan(struct apple_sleep_seq *s)
 	}
 }
 
+static u16 aseq_slc_read(struct apple_sleep_seq *s);
+static void aseq_slc_wake(struct apple_sleep_seq *s);
+
 static long aseq_report_plan_fn(void *arg)
 {
 	struct apple_sleep_seq *s = arg;
 
 	/* pd338: macOS sleeps with the SLC as iBoot left it, off; nothing turns it off yet. */
 	s->slc_enable = readl(s->base[s->soc->slc_blk] + s->soc->slc_off);
-	dev_info(s->dev, "SLC: mcc plane 0 +%#x = %#x\n", s->soc->slc_off, s->slc_enable);
+	s->slc_on = aseq_slc_read(s);
+	dev_info(s->dev, "SLC: mcc plane 0 +%#x = %#x, planes on %#x\n", s->soc->slc_off, s->slc_enable,
+		 s->slc_on);
 	aseq_report_plan(s);
 	return 0;
 }
@@ -3360,8 +3367,9 @@ static int aseq_enter(suspend_state_t state)
 			dev_err(s->dev, "refused: no row turns the SLC off (apple_sleep.slc_ok)\n");
 			return -EOPNOTSUPP;
 		}
-		if (s->slc_enable & 1) {
-			dev_err(s->dev, "refused: the SLC is on (%#x) despite slc_ok\n", s->slc_enable);
+		if ((s->slc_enable & 1) && !(s->groups & SEQ_G_MCCERR)) {
+			dev_err(s->dev, "refused: the SLC is on (%#x) and MCCERR's rows don't turn it off\n",
+				s->slc_enable);
 			return -EOPNOTSUPP;
 		}
 		/* Before anything is written: the SEP driver's .suspend must have staged its SLEEP */
@@ -3410,6 +3418,8 @@ static int aseq_enter(suspend_state_t state)
 static void aseq_wake(void)
 {
 	aseq_resume_mark(apple_sleep_seq, 6, num_online_cpus());
+	if (apple_sleep_seq)
+		aseq_slc_wake(apple_sleep_seq);
 	if (aseq_ps_saved_valid) {
 		aseq_ps_saved_valid = false;
 		aseq_ps_restore_walk(false);
@@ -3817,6 +3827,60 @@ enum {
 	T6020_BLOCKS
 };
 
+/*
+ * The SLC: four planes per MCC (+0x40000 each), enable +0x1c00, status +0x1c04. The entry turns
+ * them off through each MCC's multicast word (+0x1c1c00 <- 0, the rows ahead of MCCERR), which
+ * writes their ways back; nothing but a cold boot turns them on again. The wake does, plane by
+ * plane as m1n1's mcc_enable_cache: 1, then 12 data and 12 tag ways (aurora 64d409991ca7, #6254;
+ * not checked against macOS).
+ */
+#define ASEQ_SLC_PLANES		4
+#define ASEQ_SLC_PLANE(p)	((p) * 0x40000 + 0x1c00)
+#define ASEQ_SLC_WAYS		GENMASK(13, 4)
+#define ASEQ_SLC_WAYS_ON	0x18c0
+#define ASEQ_SLC_ON_US		10000
+
+static u16 aseq_slc_read(struct apple_sleep_seq *s)
+{
+	u16 on = 0;
+	int c, p;
+
+	if (s->soc->slc_blk != T6020_MCC)
+		return 0;
+	for (c = 0; c < 4; c++)
+		for (p = 0; p < ASEQ_SLC_PLANES; p++)
+			if (s->base[T6020_MCC0 + c] &&
+			    (readl(s->base[T6020_MCC0 + c] + ASEQ_SLC_PLANE(p)) & 1))
+				on |= BIT(c * ASEQ_SLC_PLANES + p);
+	return on;
+}
+
+/* After any .enter: a plane on at .begin and off now goes on again; a refused entry left them on */
+static void aseq_slc_wake(struct apple_sleep_seq *s)
+{
+	u16 off = s->slc_on & ~aseq_slc_read(s), back = 0;
+	int i;
+	u32 v;
+
+	if (!off)
+		return;
+	for (i = 0; i < 16; i++) {
+		void __iomem *pl;
+
+		if (!(off & BIT(i)))
+			continue;
+		pl = s->base[T6020_MCC0 + i / ASEQ_SLC_PLANES] + ASEQ_SLC_PLANE(i % ASEQ_SLC_PLANES);
+		writel(1, pl);
+		if (!readl_poll_timeout_atomic(pl + 4, v, (v & ASEQ_SLC_WAYS) == ASEQ_SLC_WAYS_ON,
+					       1, ASEQ_SLC_ON_US))
+			back |= BIT(i);
+	}
+	if (back != off)
+		pr_emerg("apple-sleep: SLC planes %#x did not come back on (of %#x)\n", off & ~back, off);
+	else
+		pr_emerg("apple-sleep: SLC back on in %d planes\n", hweight16(back));
+}
+
 /* bench keep2: atc1-3_usb_aon (AON +0x98/+0xa0/+0xa8) left on for a port whose host sleeps in place */
 static bool aseq_usb_aon_kept(const struct apple_sleep_op *op)
 {
@@ -4210,6 +4274,11 @@ static const struct apple_sleep_op t6020_entry[] = {
 	OP(PS_RAISE_AUTO, SOC, T6020_PS_APCIE_GE_SYS, 0, PCIE, "n24 #18 C2 APCIE_GE_SYS up"),
 	OP(DEADLINE, AON, 0x2002c, 10, DEADLINE, "n24 #19 C3 SMC deadline at the WDT quiesce"),
 	W32(AON, 0x4400c, 0, WDT, "n24 #19 C3 WD0 CTL"),
+	/* The SLC's planes off through each MCC's multicast word, before the error quiesce (aseq_slc_wake) */
+	W32(MCC0, 0x1c1c00, 0, MCCERR, "mcc0 SLC multicast enable <- 0 (aurora 64d409991ca7)"),
+	W32(MCC1, 0x1c1c00, 0, MCCERR, "mcc1 SLC multicast enable <- 0 (aurora 64d409991ca7)"),
+	W32(MCC2, 0x1c1c00, 0, MCCERR, "mcc2 SLC multicast enable <- 0 (aurora 64d409991ca7)"),
+	W32(MCC3, 0x1c1c00, 0, MCCERR, "mcc3 SLC multicast enable <- 0 (aurora 64d409991ca7)"),
 	/*
 	 * n24 #29, on t6020: macOS's AppleT6020PlatformErrorHandler at its platform quiesce, after
 	 * the watchdog's and the SLC's actions and before the SEP's, the PMGR's and commit 1

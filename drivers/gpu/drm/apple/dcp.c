@@ -378,16 +378,16 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 }
 
 /*
- * Frames per second (in mHz) that reached this DCP's screen over the last
- * second, from the swap completions; 0 with fewer than two in that second.
+ * Frames per second (in mHz) that reached this DCP's screen: the swap
+ * completions within the last second. A burst of a few frames counts as a
+ * few, not as the rate between them.
  */
 u64 dcp_frame_rate_mhz(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	ktime_t now = ktime_get(), newest = 0, oldest = 0;
+	ktime_t now = ktime_get();
 	unsigned long flags;
 	unsigned int i, n = 0;
-	u64 span;
 
 	if (!dcp)
 		return 0;
@@ -398,17 +398,11 @@ u64 dcp_frame_rate_mhz(struct platform_device *pdev)
 					   DCP_RATE_RING];
 		if (ktime_to_ns(ktime_sub(now, t)) > NSEC_PER_SEC)
 			break;
-		if (!n)
-			newest = t;
-		oldest = t;
 		n++;
 	}
 	spin_unlock_irqrestore(&dcp->rate_lock, flags);
 
-	if (n < 2)
-		return 0;
-	span = ktime_to_ns(ktime_sub(newest, oldest));
-	return span ? div64_u64((u64)(n - 1) * NSEC_PER_SEC * 1000, span) : 0;
+	return (u64)n * 1000;
 }
 
 int dcp_get_connector_type(struct platform_device *pdev)

@@ -204,7 +204,7 @@ struct apple_dcp {
 	 * Completion times of the last swaps, for the connector's frame_rate
 	 * attribute (how fast frames reach the screen, e.g. under VRR).
 	 */
-#define DCP_RATE_RING 64
+#define DCP_RATE_RING 256	/* one second at 240 Hz */
 	spinlock_t rate_lock;
 	ktime_t rate_ring[DCP_RATE_RING];
 	unsigned int rate_head, rate_count;

@@ -284,6 +284,24 @@ TRACE_EVENT(iomfb_vrr_timestamps,
 		      __entry->submit_timestamp)
 );
 
+TRACE_EVENT(iomfb_vrr_floor,
+	    TP_PROTO(struct apple_dcp *dcp, bool enabled, u32 min_rate),
+	    TP_ARGS(dcp, enabled, min_rate),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(bool, enabled)
+			     __field(u32, min_rate)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->enabled = enabled;
+			   __entry->min_rate = min_rate;
+	    ),
+	    TP_printk("dcp=%llx, vrr_enabled=%u, min_rate=%u.%04u Hz",
+		      __entry->dcp, __entry->enabled, __entry->min_rate >> 16,
+		      ((__entry->min_rate & 0xffff) * 10000) >> 16)
+);
+
 TRACE_EVENT(iomfb_swap_complete,
 	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id),
 	    TP_ARGS(dcp, swap_id),

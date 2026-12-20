@@ -210,6 +210,17 @@ struct apple_dcp {
 	bool use_timestamps;
 	/* adaptive sync is on at the current mode */
 	bool vrr_enabled;
+	/*
+	 * The adaptive sync minimum (16.16 Hz) of a VRR timing on a panel that
+	 * takes VRR_ENABLED live (dcp_vrr_live()): @on for VRR_ENABLED on (the
+	 * mode's minimum), @off for off (its nominal rate), @sent the one the
+	 * firmware was last given. @on is zero while not armed that way.
+	 */
+	struct {
+		u32 on, off, sent;
+	} vrr_floor;
+	/* The frame's colour matrix, sent after an adaptive sync update. */
+	struct iomfb_set_matrix_req vrr_matrix;
 	struct dcp_set_digital_out_mode_req mode;
 
 	/* completion for active turning true */
@@ -316,6 +327,22 @@ void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
 int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
+
+/*
+ * Firmware 13.5's internal panel takes VRR_ENABLED on its live mode, through
+ * the adaptive sync minimum rate (IOMFBParameter 14), see dcp_vrr_update().
+ * The external processors ignore a new minimum on a live mode.
+ */
+static inline bool dcp_vrr_live(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 && dcp->main_display &&
+	       dcp_has_panel(dcp);
+}
+
+static inline bool dcp_vrr_live_armed(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->vrr_enabled) && dcp_vrr_live(dcp);
+}
 
 #define DCP_AUDIO_MAX_CHANS 15
 

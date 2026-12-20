@@ -1259,6 +1259,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_display_mode *mode;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode *cmode = NULL;
+	bool vrr;
 	int ret;
 
 	mode = lookup_mode(dcp, &crtc_state->mode);
@@ -1295,6 +1296,16 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	/* Built-in ProMotion panels require timestamps even in fixed-120 mode. */
 	dcp->use_timestamps = mode->vrr && dcp->main_display;
 
+	/*
+	 * A panel that takes VRR_ENABLED live (dcp_vrr_live()) gets a VRR
+	 * timing with adaptive sync on whatever VRR_ENABLED says, at the
+	 * mode's minimum rate: VRR_ENABLED then only moves the minimum on the
+	 * live mode, see dcp_vrr_update(). Other pipes install what
+	 * VRR_ENABLED asks.
+	 */
+	vrr = mode->vrr && (dcp_vrr_live(dcp) || crtc_state->vrr_enabled);
+	dcp->vrr_floor.on = 0;
+
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie) {
 		return -ENOMEM;
@@ -1308,10 +1319,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	dcp->during_modeset = true;
 	dcp->swap_submit_timestamp = 0;
 
-	if (mode->vrr)
-		dcp_set_adaptive_sync(dcp,
-				      crtc_state->vrr_enabled ? mode->min_vrr : 0,
-				      cookie);
+	/* Leaving a VRR timing for a fixed one clears adaptive sync (minRR 0). */
+	if (mode->vrr || dcp->vrr_enabled)
+		dcp_set_adaptive_sync(dcp, vrr ? mode->min_vrr : 0, cookie);
 	else
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
@@ -1343,10 +1353,61 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	}
 	kref_put(&cookie->refcount, release_wait_cookie);
 	dcp->valid_mode = true;
-	dcp->vrr_enabled = mode->vrr && crtc_state->vrr_enabled;
+	dcp->vrr_enabled = vrr;
+	if (vrr && dcp_vrr_live(dcp)) {
+		u32 nominal = drm_mode_vrefresh(&crtc_state->mode) << 16;
+
+		/* Fixed refresh holds the minimum at the nominal rate. */
+		dcp->vrr_floor.on = mode->min_vrr;
+		dcp->vrr_floor.off = mode->max_vrr && mode->max_vrr < nominal ?
+				     mode->max_vrr : nominal;
+		dcp->vrr_floor.sent = mode->min_vrr;
+	}
 
 	return 0;
 }
+
+/* The 13.3 instance that firmware 13.5 runs: its panel takes VRR_ENABLED live. */
+#define DCP_VRR_LIVE (DCP_FW_VER == DCP_FW_VERSION(13, 3, 0))
+
+#if DCP_VRR_LIVE
+/*
+ * VRR_ENABLED on a live VRR timing. The firmware takes a new minimum rate
+ * (IOMFBParameter 14) without a mode set: the mode's own minimum lets the
+ * panel follow the frames, the nominal rate holds it fixed. Sends it and
+ * returns true when VRR_ENABLED changed, with @next to follow.
+ */
+static bool dcp_vrr_update(struct apple_dcp *dcp,
+			   struct drm_crtc_state *crtc_state, dcp_callback_t next)
+{
+	struct dcp_set_parameter_dcp param = {
+		.param = IOMFBPARAM_ADAPTIVE_SYNC,
+		.count = 3,
+	};
+	u32 min;
+
+	if (!dcp->vrr_enabled || !dcp->vrr_floor.on)
+		return false;
+	min = crtc_state->vrr_enabled ? dcp->vrr_floor.on : dcp->vrr_floor.off;
+	if (min == dcp->vrr_floor.sent)
+		return false;
+	dcp->vrr_floor.sent = min;
+
+	/* minRR (16.16 Hz), then mediaTargetRate and the fractional rate */
+	param.value[0] = min;
+	dev_dbg(dcp->dev, "adaptive sync minimum %#x (VRR_ENABLED %u)\n", min,
+		crtc_state->vrr_enabled);
+	trace_iomfb_vrr_floor(dcp, crtc_state->vrr_enabled, min);
+	dcp_set_parameter_dcp(dcp, false, &param, next, NULL);
+	return true;
+}
+
+/* After an adaptive sync update: the frame's colour matrix, then the swap. */
+static void dcp_matrix_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	iomfb_set_matrix(dcp, false, &dcp->vrr_matrix, do_swap, NULL);
+}
+#endif
 
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
@@ -1462,7 +1523,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * testing shows that using the current submission time together
 		 * with the previous accepted swap makes DCP follow swap pacing.
 		 */
-		if (!submit_timestamp)
+		/*
+		 * Firmware 27 in aurora, and the live panel here: a previous
+		 * swap from the future or more than a second old, as after an
+		 * idle period, is replaced by now; the firmware paces from it.
+		 */
+		if (!submit_timestamp ||
+		    (dcp_vrr_live_armed(dcp) &&
+		     (submit_timestamp > timestamp ||
+		      timestamp - submit_timestamp > arch_timer_get_cntfrq())))
 			submit_timestamp = timestamp;
 
 		/* Firmware 12.x/13.x requires timestamp types 1, 2, and 7. */
@@ -1501,9 +1570,19 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			mat.matrix[0] = mat.matrix[4] = mat.matrix[8] = 1LLU << 32;
 		}
 
+#if DCP_VRR_LIVE
+		dcp->vrr_matrix = mat;
+		if (dcp_vrr_update(dcp, crtc_state, dcp_matrix_then_swap))
+			return;
+#endif
 		iomfb_set_matrix(dcp, false, &mat, do_swap, NULL);
-	} else
+	} else {
+#if DCP_VRR_LIVE
+		if (dcp_vrr_update(dcp, crtc_state, do_swap))
+			return;
+#endif
 		do_swap(dcp, NULL, NULL);
+	}
 }
 
 static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)

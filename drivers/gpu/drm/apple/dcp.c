@@ -354,6 +354,20 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
+	/*
+	 * The panel of firmware 13.5 takes VRR_ENABLED with the next frame,
+	 * without a mode set (dcp_vrr_update()): every mode set of its VRR
+	 * timing arms adaptive sync. Other pipes apply adaptive sync inside
+	 * iomfb_modeset(), so a VRR_ENABLED change needs a mode set there.
+	 */
+	if (crtc_state->enable && !dcp_vrr_live(dcp)) {
+		struct drm_crtc_state *old =
+			drm_atomic_get_old_crtc_state(commit, crtc);
+
+		if (old && old->vrr_enabled != crtc_state->vrr_enabled)
+			crtc_state->mode_changed = true;
+	}
+
 	needs_modeset = drm_atomic_crtc_needs_modeset(crtc_state) || !dcp->valid_mode;
 	if (!needs_modeset && !dcp->connector->connected) {
 		dev_err(dcp->dev, "crtc_atomic_check: disconnected but no modeset\n");

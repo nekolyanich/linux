@@ -125,6 +125,14 @@
 		"atc2-dpphy", "atc2-dpin0", "atc2-dpin1";
 };
 
+/*
+ * dcpext1's DP audio: the display switch drives a Type-C display from either
+ * external DCP, and only dcpext0 had its audio controller enabled
+ */
+&dpaudio2 {
+	status = "okay";
+};
+
 &dcpext0 {
 	/*  HDMI HPD gpio, used as interrupt*/
 	hdmi-hpd-gpios = <&pinctrl_aop 25 GPIO_ACTIVE_HIGH>;

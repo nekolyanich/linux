@@ -106,6 +106,24 @@ static const struct snd_pcm_hardware dcp_pcm_hw = {
 	.periods_max		= DCPAUD_MAX_PERIODS,
 };
 
+static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = {
+	.info	 = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
+		   SNDRV_PCM_INFO_INTERLEAVED,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+		   SNDRV_PCM_FMTBIT_S32_LE,
+	.rates			= SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+				  SNDRV_PCM_RATE_48000,
+	.rate_min		= 32000,
+	.rate_max		= 48000,
+	.channels_min		= 2,
+	.channels_max		= 2,
+	.buffer_bytes_max	= SIZE_MAX,
+	.period_bytes_min	= 4096,
+	.period_bytes_max	= SIZE_MAX,
+	.periods_min		= 2,
+	.periods_max		= DCPAUD_MAX_PERIODS,
+};
+
 static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
 {
 	int ret;
@@ -303,8 +321,22 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 
 	if (connected) {
 		ret = dcpaud_read_remote_info(dcpaud);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_dbg(dcpaud->dev, "no remote info: %d\n", ret);
+			connected = false;
+		}
+	}
+
+	/*
+	 * Without a sink there are no elements to derive constraints from: offer
+	 * plain stereo, as HDA HDMI does (aurora's dcp_pcm_hw_unplugged). PipeWire
+	 * probes the PCM once as the card appears and drops its UCM profile for
+	 * good if no configuration fits, so a display routed to this DCP later
+	 * had no port. The stream starts only on a live connection (trigger).
+	 */
+	if (!connected) {
+		hw = dcp_pcm_hw_unplugged;
+		goto refine;
 	}
 
 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_FORMAT,
@@ -318,6 +350,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_CHANNELS, -1);
 
 	hw = dcp_pcm_hw;
+refine:
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 			  SNDRV_PCM_INFO_INTERLEAVED;
 	hw.periods_min = 2;

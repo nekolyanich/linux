@@ -200,6 +200,14 @@ struct apple_dcp {
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
+	/*
+	 * Completion times of the last swaps, for the connector's frame_rate
+	 * attribute (how fast frames reach the screen, e.g. under VRR).
+	 */
+#define DCP_RATE_RING 64
+	spinlock_t rate_lock;
+	ktime_t rate_ring[DCP_RATE_RING];
+	unsigned int rate_head, rate_count;
 	ktime_t swap_start;
 	/* arch counter at the last accepted swap, 0 after a mode set */
 	u64 swap_submit_timestamp;

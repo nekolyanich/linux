@@ -377,6 +377,40 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	return 0;
 }
 
+/*
+ * Frames per second (in mHz) that reached this DCP's screen over the last
+ * second, from the swap completions; 0 with fewer than two in that second.
+ */
+u64 dcp_frame_rate_mhz(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	ktime_t now = ktime_get(), newest = 0, oldest = 0;
+	unsigned long flags;
+	unsigned int i, n = 0;
+	u64 span;
+
+	if (!dcp)
+		return 0;
+
+	spin_lock_irqsave(&dcp->rate_lock, flags);
+	for (i = 0; i < dcp->rate_count; i++) {
+		ktime_t t = dcp->rate_ring[(dcp->rate_head + DCP_RATE_RING - 1 - i) %
+					   DCP_RATE_RING];
+		if (ktime_to_ns(ktime_sub(now, t)) > NSEC_PER_SEC)
+			break;
+		if (!n)
+			newest = t;
+		oldest = t;
+		n++;
+	}
+	spin_unlock_irqrestore(&dcp->rate_lock, flags);
+
+	if (n < 2)
+		return 0;
+	span = ktime_to_ns(ktime_sub(newest, oldest));
+	return span ? div64_u64((u64)(n - 1) * NSEC_PER_SEC * 1000, span) : 0;
+}
+
 int dcp_get_connector_type(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -1309,6 +1343,7 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 			 dcp->index, dcp->dptx_phy, dcp->dptx_die, dcp->dptx_core,
 			 dcp->dptx_tunneled ? " (tunnelled)" : "");
 	mutex_init(&dcp->hpd_mutex);
+	spin_lock_init(&dcp->rate_lock);
 
 	if (!show_notch)
 		ret = of_property_read_u32(dev->of_node, "apple,notch-height",

@@ -124,8 +124,17 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 				   struct DCP_FW_NAME(dc_swap_complete_resp) *resp)
 {
 	ktime_t now = ktime_get();
+	unsigned long flags;
+
 	trace_iomfb_swap_complete(dcp, resp->swap_id);
 	dcp->last_swap_id = resp->swap_id;
+
+	spin_lock_irqsave(&dcp->rate_lock, flags);
+	dcp->rate_ring[dcp->rate_head] = now;
+	dcp->rate_head = (dcp->rate_head + 1) % DCP_RATE_RING;
+	if (dcp->rate_count < DCP_RATE_RING)
+		dcp->rate_count++;
+	spin_unlock_irqrestore(&dcp->rate_lock, flags);
 
 	dcp_drm_crtc_page_flip(dcp, now);
 	if (dcp->crc_enabled) {

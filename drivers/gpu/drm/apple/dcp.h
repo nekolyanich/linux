@@ -34,6 +34,7 @@ void dcp_poweron(struct platform_device *pdev);
 int dcp_set_crc(struct drm_crtc *crtc, bool enabled);
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
 int dcp_get_connector_type(struct platform_device *pdev);
+u64 dcp_frame_rate_mhz(struct platform_device *pdev);
 bool dcp_wants_switch_connector(struct platform_device *pdev);
 bool dcp_connector_is_current(struct platform_device *pdev,
 			      struct apple_connector *connector);

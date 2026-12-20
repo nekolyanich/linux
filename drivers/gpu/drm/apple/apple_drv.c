@@ -243,7 +243,36 @@ static void appledrm_connector_cleanup(struct drm_connector *connector)
 	kfree(to_apple_connector(connector));
 }
 
+/*
+ * frame_rate: how fast frames have reached this screen over the last second,
+ * from the DCP's swap completions ("50.0"); "0.0" with no frame in a second.
+ * Under VRR this is the screen's refresh rate within its range; without VRR
+ * it is the client's frame rate on the fixed refresh grid.
+ */
+static ssize_t frame_rate_show(struct device *kdev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_connector *ac = to_apple_connector(connector);
+	u64 mhz = ac->dcp ? dcp_frame_rate_mhz(ac->dcp) : 0;
+
+	return sysfs_emit(buf, "%llu.%llu\n", mhz / 1000, (mhz % 1000) / 100);
+}
+static DEVICE_ATTR_RO(frame_rate);
+
+static int apple_connector_late_register(struct drm_connector *connector)
+{
+	return device_create_file(connector->kdev, &dev_attr_frame_rate);
+}
+
+static void apple_connector_early_unregister(struct drm_connector *connector)
+{
+	device_remove_file(connector->kdev, &dev_attr_frame_rate);
+}
+
 static const struct drm_connector_funcs apple_connector_funcs = {
+	.late_register		= apple_connector_late_register,
+	.early_unregister	= apple_connector_early_unregister,
 	.fill_modes		= drm_helper_probe_single_connector_modes,
 	.destroy		= appledrm_connector_cleanup,
 	.reset			= drm_atomic_helper_connector_reset,

@@ -36,9 +36,6 @@
 	width-mm = <346>;
 	height-mm = <223>;
 	adj-height-mm = <216>;
-	/* ADT backlight: EDRPotentialHeadroom (16.16), LmaxProduct */
-	apple,edr-potential-headroom = <0x100000>;
-	apple,peak-brightness = <1600>;
 };
 
 &aop_audio {

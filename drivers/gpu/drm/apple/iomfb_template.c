@@ -913,6 +913,19 @@ static void aborted_swaps_dcp_poff(struct apple_dcp *dcp, void *out, void *cooki
 #endif
 }
 
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+/*
+ * The SDR backlight of a 13.5 swap: calculate_dac() gives bits 55..24 of the
+ * binary64 nit value, whose top byte is 0x40 (2..65535 nits); off is 0.
+ * These are the bytes the old bl_unk/bl_value/bl_power names wrote.
+ */
+static void dcp_swap_set_bl(struct DCP_FW_NAME(dcp_swap) *swap, u32 dac, bool on)
+{
+	swap->bl_flags[0] = 1;
+	swap->bl_nits = cpu_to_le64(on ? (0x40ULL << 56) | ((u64)dac << 24) : 0);
+}
+#endif
+
 void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 {
 	int ret, swap_id;
@@ -949,6 +962,9 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	 * brightness.
 	 */
 	if (dcp_has_panel(dcp)) {
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		dcp_swap_set_bl(&swap->swap, 0, false);
+#else
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7, 0)
 		swap->swap.bl_unk = 1;
 #else
@@ -956,6 +972,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 #endif
 		swap->swap.bl_value = 0;
 		swap->swap.bl_power = 0;
+#endif
 	}
 
 	/* Null all surfaces */
@@ -1616,6 +1633,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 	/* update brightness if changed */
 	if (dcp_has_panel(dcp) && dcp->brightness.update) {
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		dcp_swap_set_bl(&req->swap, dcp->brightness.dac, true);
+#else
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 		req->swap.bl_update = 1;
 #else
@@ -1623,6 +1643,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		req->swap.bl_value = dcp->brightness.dac;
 		req->swap.bl_power = 0x40;
+#endif
 		dcp->brightness.update = false;
 	}
 

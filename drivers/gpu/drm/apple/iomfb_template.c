@@ -1336,21 +1336,41 @@ static const u32 dcp_matrix_srgb[] = {
 
 static void dcp_edr_block_next(struct apple_dcp *dcp);
 
+/* A slot is switched only when both its curve and matrix replies are 0. */
+#define DCP_EDR_BLOCK_TRIES 3
+
 static void dcp_edr_block_done(struct apple_dcp *dcp, void *out, void *cookie)
 {
 	u32 pos = (uintptr_t)cookie, slot = pos / 2, ret = *(u32 *)out;
 
-	if (ret)
-		dev_warn_ratelimited(dcp->dev, "set_block_dcp %s slot %u: %u\n",
-				     pos & 1 ? "matrix" : "curve", slot, ret);
 	trace_iomfb_edr_block(dcp, pos & 1 ? DCP_BLOCK_MATRIX : DCP_BLOCK_CURVE,
 			      slot, dcp->edr.todo_pq, ret);
-	if (pos & 1) {
+	if (!(pos & 1)) {
+		dcp->edr.curve_ret = ret;
+		dcp_edr_block_next(dcp);
+		return;
+	}
+	if (!ret && !dcp->edr.curve_ret) {
 		if (dcp->edr.todo_pq)
 			dcp->edr.pq_slots |= BIT(slot);
 		else
 			dcp->edr.pq_slots &= ~BIT(slot);
 		dcp->edr.unknown_slots &= ~BIT(slot);
+		dcp->edr.tries[slot] = 0;
+	} else {
+		/* half-switched or not at all: restate it on the next swap */
+		dcp->edr.pq_slots &= ~BIT(slot);
+		dcp->edr.unknown_slots |= BIT(slot);
+		if (!dcp->edr.tries[slot])
+			dev_warn(dcp->dev, "set_block_dcp %s slot %u: curve %u matrix %u\n",
+				 dcp->edr.todo_pq ? "pq" : "sdr", slot,
+				 dcp->edr.curve_ret, ret);
+		if (++dcp->edr.tries[slot] >= DCP_EDR_BLOCK_TRIES) {
+			dcp->edr.failed_slots |= BIT(slot);
+			dev_warn(dcp->dev, "set_block_dcp %s slot %u: giving up after %u tries\n",
+				 dcp->edr.todo_pq ? "pq" : "sdr", slot,
+				 DCP_EDR_BLOCK_TRIES);
+		}
 	}
 	dcp_edr_block_next(dcp);
 }
@@ -1413,10 +1433,16 @@ static void dcp_edr_blocks_plan(struct apple_dcp *dcp, u8 rgb_slots)
 {
 	u8 slots;
 
+	if (dcp->edr.tries_pq != dcp->output_edr) {
+		dcp->edr.tries_pq = dcp->output_edr;
+		dcp->edr.failed_slots = 0;
+		memset(dcp->edr.tries, 0, sizeof(dcp->edr.tries));
+	}
 	if (dcp->output_edr)
 		slots = (rgb_slots | dcp->edr.unknown_slots) & ~dcp->edr.pq_slots;
 	else
 		slots = dcp->edr.pq_slots | dcp->edr.unknown_slots;
+	slots &= ~dcp->edr.failed_slots;
 	if (!slots || !dcp_methods[dcpep_set_block_dcp].tag[0])
 		return;
 	if (!dcp->edr.block_req)

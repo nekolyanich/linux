@@ -249,6 +249,16 @@ struct apple_dcp {
 		bool todo_pq;
 		/* the next write of the chain: slot x 2 + (matrix) */
 		u8 todo_pos;
+		/* status of the chain's last curve write, for its matrix reply */
+		u32 curve_ret;
+		/*
+		 * Failed writes in a row per slot, toward PQ if @tries_pq; at
+		 * DCP_EDR_BLOCK_TRIES the slot joins @failed_slots and is not
+		 * written again until the direction changes or a resync.
+		 */
+		u8 tries[SWAP_SURFACES];
+		bool tries_pq;
+		u8 failed_slots;
 		struct dcp_set_block_dcp_req *block_req;
 	} edr;
 	/*
@@ -374,6 +384,8 @@ static inline void dcp_edr_resync(struct apple_dcp *dcp)
 	dcp->edr.resync = true;
 	dcp->edr.unknown_slots |= dcp->edr.pq_slots;
 	dcp->edr.pq_slots = 0;
+	dcp->edr.failed_slots = 0;
+	memset(dcp->edr.tries, 0, sizeof(dcp->edr.tries));
 }
 
 int dcp_backlight_register(struct apple_dcp *dcp);

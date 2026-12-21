@@ -228,6 +228,8 @@ struct apple_dcp {
 	bool output_pq;
 	/* send IOMFB parameters 3 and 6 after this mode set */
 	bool hdr_params;
+	/* the EDR panel shows PQ BT.2020 as EDR from this swap on */
+	bool output_edr;
 	/*
 	 * The adaptive sync minimum (16.16 Hz) of a VRR timing on a panel that
 	 * takes VRR_ENABLED live (dcp_vrr_live()): @on for VRR_ENABLED on (the

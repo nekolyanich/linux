@@ -450,14 +450,14 @@ static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
 	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !dcp->main_display;
 }
 
-/* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
-static u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			struct drm_atomic_commit *commit)
+/* The state of the connector on @crtc in @commit, or its current one. */
+static const struct drm_connector_state *
+dcp_crtc_conn_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		    struct drm_atomic_commit *commit)
 {
 	const struct drm_connector_state *conn_state = NULL;
 	struct drm_connector_state *state;
 	struct drm_connector *connector;
-	const struct hdr_output_metadata *hdr;
 	int i;
 
 	for_each_new_connector_in_state(commit, connector, state, i)
@@ -467,25 +467,71 @@ static u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	if (!conn_state && dcp->connector && dcp->connector->base.state &&
 	    dcp->connector->base.state->crtc == crtc)
 		conn_state = dcp->connector->base.state;
+	return conn_state;
+}
+
+/* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
+static u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			struct drm_atomic_commit *commit)
+{
+	const struct drm_connector_state *conn_state =
+		dcp_crtc_conn_state(dcp, crtc, commit);
+	const struct hdr_output_metadata *hdr;
+
 	if (!conn_state || !conn_state->hdr_output_metadata)
 		return HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
 	hdr = conn_state->hdr_output_metadata->data;
 	return hdr->hdmi_metadata_type1.eotf;
 }
 
-/* Only an SDR or a PQ signal, and PQ only where the timing has an element. */
+/*
+ * The EDR panel once DCP runs it as the main display: EDR on the live link,
+ * no mode set (aurora f2802e92; macOS 13 has none at the switch).
+ */
+static bool dcp_panel_edr_live(struct apple_dcp *dcp)
+{
+	return dcp->main_display && dcp_panel_edr(to_platform_device(dcp->dev));
+}
+
+/*
+ * EDR for the frames of @commit: a PQ signal in BT.2020 (aurora 10c70d09:
+ * PQ metadata alone stays SDR), on the EDR panel.
+ */
+static bool dcp_crtc_edr(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			 struct drm_atomic_commit *commit)
+{
+	const struct drm_connector_state *conn_state =
+		dcp_crtc_conn_state(dcp, crtc, commit);
+
+	return dcp_panel_edr_live(dcp) && conn_state &&
+	       conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
+	       dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084;
+}
+
+/*
+ * Only an SDR or a PQ signal, and PQ only where the timing has an element,
+ * or on the EDR panel, which takes it on any commit.
+ */
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit)
 {
 	struct drm_crtc_state *crtc_state =
 		drm_atomic_get_new_crtc_state(commit, crtc);
 	struct dcp_display_mode *mode;
+	u8 eotf;
 
-	if (!crtc_state || !crtc_state->enable ||
-	    !drm_atomic_crtc_needs_modeset(crtc_state))
+	if (!crtc_state || !crtc_state->enable)
 		return 0;
 
-	switch (dcp_crtc_eotf(dcp, crtc, commit)) {
+	eotf = dcp_crtc_eotf(dcp, crtc, commit);
+	if (dcp_panel_edr(to_platform_device(dcp->dev)))
+		return eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+		       (eotf == HDMI_EOTF_SMPTE_ST2084 && dcp->main_display) ?
+		       0 : -EINVAL;
+	if (!drm_atomic_crtc_needs_modeset(crtc_state))
+		return 0;
+
+	switch (eotf) {
 	case HDMI_EOTF_TRADITIONAL_GAMMA_SDR:
 		return 0;
 	case HDMI_EOTF_SMPTE_ST2084:
@@ -574,6 +620,8 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	} else if (dcp->ch_cmd.warned_busy) {
 		dcp->ch_cmd.warned_busy = false;
 	}
+
+	dcp->output_edr = dcp_crtc_edr(dcp, crtc, commit);
 
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:

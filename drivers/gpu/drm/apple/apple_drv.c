@@ -312,6 +312,9 @@ static int apple_connector_atomic_check(struct drm_connector *connector,
 	crtc_state = drm_atomic_get_crtc_state(state, new_state->crtc);
 	if (IS_ERR(crtc_state))
 		return PTR_ERR(crtc_state);
+	/* The EDR panel takes either with the next swap, its planes retagged. */
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP)
+		return drm_atomic_add_affected_planes(state, new_state->crtc);
 	crtc_state->mode_changed = true;
 	return 0;
 }
@@ -334,16 +337,20 @@ static const struct drm_crtc_helper_funcs apple_crtc_helper_funcs = {
 /*
  * External displays can take a PQ BT.2020 signal where the firmware offers
  * one (dcp_crtc_check_hdr()): Colorspace (Default, BT2020_RGB) and
- * HDR_OUTPUT_METADATA, as aurora 2c3a6626 does for 26.x.
+ * HDR_OUTPUT_METADATA, as aurora 2c3a6626 does for 26.x. The panel takes
+ * them where it has EDR headroom (dcp_panel_edr(), aurora 46ff84f8).
  */
-static int apple_connector_attach_hdr(struct drm_connector *connector)
+static int apple_connector_attach_hdr(struct drm_connector *connector,
+				      struct platform_device *dcp)
 {
 	const u32 colorspaces = BIT(DRM_MODE_COLORIMETRY_BT2020_RGB);
 	int ret;
 
-	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP)
-		return 0;
-	if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA)
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP) {
+		if (!dcp_panel_edr(dcp))
+			return 0;
+		ret = drm_mode_create_dp_colorspace_property(connector, colorspaces);
+	} else if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA)
 		ret = drm_mode_create_hdmi_colorspace_property(connector, colorspaces);
 	else
 		ret = drm_mode_create_dp_colorspace_property(connector, colorspaces);
@@ -398,7 +405,7 @@ static int apple_probe_switch_connector(struct drm_device *drm,
 	if (ret)
 		return ret;
 
-	return apple_connector_attach_hdr(&connector->base);
+	return apple_connector_attach_hdr(&connector->base, dcp);
 }
 
 static int apple_probe_per_dcp(struct device *dev,
@@ -502,7 +509,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	if (ret)
 		return ret;
 
-	ret = apple_connector_attach_hdr(&connector->base);
+	ret = apple_connector_attach_hdr(&connector->base, dcp);
 	if (ret)
 		return ret;
 

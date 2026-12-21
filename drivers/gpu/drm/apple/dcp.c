@@ -412,6 +412,20 @@ int dcp_get_connector_type(struct platform_device *pdev)
 	return (dcp->connector_type);
 }
 
+/*
+ * The panel of firmware 13.5 with EDR headroom (dcp_panel_read_edr()): it
+ * shows PQ as EDR on its SDR link, switched by the swaps without a mode set,
+ * as macOS 13 does (notes/display/panel-edr-macos.md).
+ */
+bool dcp_panel_edr(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	       dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
+	       dcp->panel.edr_headroom;
+}
+
 #define DPTX_CONNECT_TIMEOUT msecs_to_jiffies(2000)
 
 static void dcp_dptx_xbar_select(struct apple_dcp *dcp)

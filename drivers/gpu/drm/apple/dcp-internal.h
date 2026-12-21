@@ -230,6 +230,17 @@ struct apple_dcp {
 	bool hdr_params;
 	/* the EDR panel shows PQ BT.2020 as EDR from this swap on */
 	bool output_edr;
+	/* EDR on the 13.5 panel's swaps (dcp_edr_prepare()) */
+	struct {
+		/* headroom of the last swap, 16.16; 0: SDR, no EDR field sent */
+		u32 hm;
+		/* EDR has been on since boot */
+		bool used;
+		/* the firmware may have lost the EDR state: resend it, ramp from 1 */
+		bool resync;
+		/* edr_headroom above 1.0 was last sent */
+		bool headroom_sent;
+	} edr;
 	/*
 	 * The adaptive sync minimum (16.16 Hz) of a VRR timing on a panel that
 	 * takes VRR_ENABLED live (dcp_vrr_live()): @on for VRR_ENABLED on (the
@@ -343,6 +354,15 @@ struct apple_dcp {
 };
 
 void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+
+/*
+ * The DCP was powered, put to sleep or restarted: its EDR state is not
+ * known; the next swap of the EDR panel restates it (dcp_edr_prepare()).
+ */
+static inline void dcp_edr_resync(struct apple_dcp *dcp)
+{
+	dcp->edr.resync = true;
+}
 
 int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);

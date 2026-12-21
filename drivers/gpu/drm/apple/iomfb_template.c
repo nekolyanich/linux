@@ -26,6 +26,7 @@
 
 #include "dcp.h"
 #include "dcp-internal.h"
+#include "dcp-edr.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
 #include "parser.h"
@@ -840,6 +841,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	int ret;
 	u32 handle;
 	dev_info(dcp->dev, "dcp_poweron() starting\n");
+	dcp_edr_resync(dcp);
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
@@ -924,6 +926,65 @@ static void dcp_swap_set_bl(struct DCP_FW_NAME(dcp_swap) *swap, u32 dac, bool on
 	swap->bl_flags[0] = 1;
 	swap->bl_nits = cpu_to_le64(on ? (0x40ULL << 56) | ((u64)dac << 24) : 0);
 }
+
+/*
+ * EDR on the 13.5 panel, as macOS 13 runs it (notes/display/panel-edr-macos.md
+ * §2; aurora 7e6b33aa, 20f21044): each swap asks for SDR white x H nits and
+ * scales the picture by 1 / H, H moving up one step per swap to peak / white
+ * (at most the ADT's EDRPotentialHeadroom) and down at once. The backlight
+ * limit follows at 1.3 x nits, never under the SDR maximum; edr_headroom
+ * carries H while EDR is on and 1.0 once after. Returns to SDR in one swap
+ * (aurora 46861edf; not seen in macOS). Nothing is sent on a panel that has
+ * never had EDR on, so its SDR swaps keep their bytes.
+ */
+static void dcp_edr_prepare(struct apple_dcp *dcp,
+			    struct DCP_FW_NAME(dcp_swap) *swap, bool carries)
+{
+	u32 cur = dcp->edr.hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, next;
+	u64 white, nits, limit, sdr_max;
+	bool resync = dcp->edr.resync;
+
+	if (!dcp->output_edr && !dcp->edr.hm && !(resync && dcp->edr.used)) {
+		dcp->edr.resync = false;
+		return;
+	}
+	if (!dcp->brightness.dac)
+		return;
+	dcp->edr.resync = false;
+	dcp->edr.used = true;
+
+	white = (0x40ULL << 56) | ((u64)dcp->brightness.dac << 24);
+	if (dcp->output_edr)
+		target = dcp_edr_target(dcp->panel.peak_nits,
+					dcp_binary64_millinits(white),
+					dcp->panel.edr_headroom);
+	if (resync)
+		cur = DCP_EDR_UNITY;
+	if (cur == target && !carries && !resync &&
+	    dcp->edr.headroom_sent == dcp->output_edr)
+		return;
+
+	next = resync && dcp->output_edr ? DCP_EDR_UNITY : dcp_edr_next(cur, target);
+	nits = next == DCP_EDR_UNITY ? white :
+	       dcp_binary64_scale(white, next, DCP_EDR_UNITY);
+	sdr_max = dcp_binary64_ratio(max(dcp->brightness.maximum, 2U), 1);
+	limit = max(dcp_binary64_scale(nits, 13, 10), sdr_max);
+
+	swap->bl_flags[0] = 1;
+	swap->bl_nits = cpu_to_le64(nits);
+	swap->bl_flags[1] = 1;
+	swap->bl_limit = cpu_to_le64(limit);
+	swap->bl_flags[2] = 1;
+	swap->edr_scale = cpu_to_le64(dcp_binary64_ratio(DCP_EDR_UNITY, next));
+	if (dcp->output_edr || dcp->edr.headroom_sent || resync) {
+		swap->bl_flags[4] = 1;
+		swap->edr_headroom = cpu_to_le64(dcp->output_edr ?
+			dcp_binary64_ratio(next, DCP_EDR_UNITY) :
+			dcp_binary64_ratio(1, 1));
+		dcp->edr.headroom_sent = dcp->output_edr;
+	}
+	dcp->edr.hm = !dcp->output_edr && next == DCP_EDR_UNITY ? 0 : next;
+}
 #endif
 
 void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
@@ -964,6 +1025,16 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	if (dcp_has_panel(dcp)) {
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 		dcp_swap_set_bl(&swap->swap, 0, false);
+		/* Off at SDR scale: the first lit swap ramps EDR from 1 again. */
+		if (dcp->edr.hm) {
+			swap->swap.bl_flags[2] = 1;
+			swap->swap.edr_scale = cpu_to_le64(dcp_binary64_ratio(1, 1));
+			swap->swap.bl_flags[4] = 1;
+			swap->swap.edr_headroom = cpu_to_le64(dcp_binary64_ratio(1, 1));
+			dcp->edr.hm = 0;
+			dcp->edr.headroom_sent = false;
+		}
+		dcp_edr_resync(dcp);
 #else
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7, 0)
 		swap->swap.bl_unk = 1;
@@ -1053,6 +1124,7 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 
 	struct dcp_wait_cookie *cookie;
 
+	dcp_edr_resync(dcp);
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return;
@@ -1493,6 +1565,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_UNION(dcp->swap);
 	int plane_idx, l;
 	int has_surface = 0;
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	bool carries = false;
+#endif
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
@@ -1638,6 +1713,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	if (dcp_has_panel(dcp) && dcp->brightness.update) {
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 		dcp_swap_set_bl(&req->swap, dcp->brightness.dac, true);
+		carries = true;
 #else
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 		req->swap.bl_update = 1;
@@ -1649,6 +1725,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		dcp->brightness.update = false;
 	}
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	if (dcp_has_panel(dcp) && has_surface)
+		dcp_edr_prepare(dcp, &req->swap, carries);
+#endif
 
 	if (crtc_state->color_mgmt_changed) {
 		struct iomfb_set_matrix_req mat = {
@@ -1719,6 +1799,7 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 		};
 
 	dev_info(dcp->dev, "DCP booted\n");
+	dcp_edr_resync(dcp);
 
 	iomfb_get_color_remap_mode(dcp, false, &color_remap, init_1, cookie);
 }
@@ -1754,6 +1835,7 @@ int DCP_FW_NAME(iomfb_s2r_link_sleep)(struct apple_dcp *dcp, bool teardown)
 
 	if (!dcp_methods[dcpep_s2r_link_sleep].tag[0])
 		return -EOPNOTSUPP;
+	dcp_edr_resync(dcp);
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return -ENOMEM;

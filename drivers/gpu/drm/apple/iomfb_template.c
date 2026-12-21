@@ -956,6 +956,9 @@ static void dcp_edr_prepare(struct apple_dcp *dcp,
 		target = dcp_edr_target(dcp->panel.peak_nits,
 					dcp_binary64_millinits(white),
 					dcp->panel.edr_headroom);
+	if (dcp->output_edr && dcp_edr_h_cap >= 100)
+		target = min_t(u64, target,
+			       div_u64((u64)dcp_edr_h_cap * DCP_EDR_UNITY, 100));
 	if (resync)
 		cur = DCP_EDR_UNITY;
 	if (cur == target && !carries && !resync &&

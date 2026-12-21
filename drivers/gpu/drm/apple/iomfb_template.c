@@ -1630,6 +1630,15 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 	dcp->during_modeset = true;
 	dcp->swap_submit_timestamp = 0;
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	/*
+	 * macOS never set a mode with EDR up: what the firmware keeps of the
+	 * scale, nits and input stage across it is untraced. Restate them on
+	 * the next swap, ramping from 1, as after a power cycle.
+	 */
+	if (dcp_has_panel(dcp))
+		dcp_edr_resync(dcp);
+#endif
 
 	/* Leaving a VRR timing for a fixed one clears adaptive sync (minRR 0). */
 	if (mode->vrr || dcp->vrr_enabled)

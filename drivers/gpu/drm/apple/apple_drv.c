@@ -285,21 +285,35 @@ static const struct drm_connector_funcs apple_connector_funcs = {
 
 /*
  * A DCP with both an HDMI-A and a switch connector drives one of them at a
- * time; refuse to put its CRTC on the other.
+ * time; refuse to put its CRTC on the other. The output colour element
+ * follows Colorspace and HDR_OUTPUT_METADATA: a change of either is a mode
+ * set (dcp_crtc_check_hdr() then checks the timing has a PQ element).
  */
 static int apple_connector_atomic_check(struct drm_connector *connector,
 					struct drm_atomic_commit *state)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
 	struct drm_connector_state *old_state, *new_state;
+	struct drm_crtc_state *crtc_state;
 
 	old_state = drm_atomic_get_old_connector_state(state, connector);
 	new_state = drm_atomic_get_new_connector_state(state, connector);
-	if (!new_state->crtc || new_state->crtc == old_state->crtc)
+	if (!new_state->crtc)
 		return 0;
 
-	return dcp_connector_is_current(apple_connector->dcp, apple_connector) ?
-		0 : -EINVAL;
+	if (new_state->crtc != old_state->crtc &&
+	    !dcp_connector_is_current(apple_connector->dcp, apple_connector))
+		return -EINVAL;
+
+	if (old_state->colorspace == new_state->colorspace &&
+	    drm_connector_atomic_hdr_metadata_equal(old_state, new_state))
+		return 0;
+
+	crtc_state = drm_atomic_get_crtc_state(state, new_state->crtc);
+	if (IS_ERR(crtc_state))
+		return PTR_ERR(crtc_state);
+	crtc_state->mode_changed = true;
+	return 0;
 }
 
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs = {
@@ -316,6 +330,31 @@ static const struct drm_crtc_helper_funcs apple_crtc_helper_funcs = {
 	.atomic_disable		= apple_crtc_atomic_disable,
 	.mode_fixup		= dcp_crtc_mode_fixup,
 };
+
+/*
+ * External displays can take a PQ BT.2020 signal where the firmware offers
+ * one (dcp_crtc_check_hdr()): Colorspace (Default, BT2020_RGB) and
+ * HDR_OUTPUT_METADATA, as aurora 2c3a6626 does for 26.x.
+ */
+static int apple_connector_attach_hdr(struct drm_connector *connector)
+{
+	const u32 colorspaces = BIT(DRM_MODE_COLORIMETRY_BT2020_RGB);
+	int ret;
+
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP)
+		return 0;
+	if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA)
+		ret = drm_mode_create_hdmi_colorspace_property(connector, colorspaces);
+	else
+		ret = drm_mode_create_dp_colorspace_property(connector, colorspaces);
+	if (ret)
+		return ret;
+	ret = drm_connector_attach_colorspace_property(connector);
+	if (ret)
+		return ret;
+	drm_connector_attach_hdr_output_metadata_property(connector);
+	return 0;
+}
 
 /*
  * The display switch routes a DCP with a fixed HDMI port to Type-C ports as
@@ -355,7 +394,11 @@ static int apple_probe_switch_connector(struct drm_device *drm,
 	if (ret)
 		return ret;
 
-	return drm_connector_attach_vrr_capable_property(&connector->base);
+	ret = drm_connector_attach_vrr_capable_property(&connector->base);
+	if (ret)
+		return ret;
+
+	return apple_connector_attach_hdr(&connector->base);
 }
 
 static int apple_probe_per_dcp(struct device *dev,
@@ -456,6 +499,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		return ret;
 
 	ret = drm_connector_attach_vrr_capable_property(&connector->base);
+	if (ret)
+		return ret;
+
+	ret = apple_connector_attach_hdr(&connector->base);
 	if (ret)
 		return ret;
 

@@ -374,7 +374,7 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 		return -EINVAL;
 	}
 
-	return 0;
+	return dcp_crtc_check_hdr(dcp, crtc, commit);
 }
 
 /*

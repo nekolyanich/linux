@@ -8,6 +8,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/hdmi.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
 #include <linux/module.h>
@@ -16,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
@@ -436,6 +438,64 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
 	return lookup_mode(dcp, mode) ? MODE_OK : MODE_BAD;
+}
+
+/*
+ * PQ output has been brought up on the external DCPs of firmware 13.5
+ * (macOS 13.5 drives the U2725QE in HDR through the timing's PQ element);
+ * the panels and the other firmware keep SDR.
+ */
+static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !dcp->main_display;
+}
+
+/* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
+static u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			struct drm_atomic_commit *commit)
+{
+	const struct drm_connector_state *conn_state = NULL;
+	struct drm_connector_state *state;
+	struct drm_connector *connector;
+	const struct hdr_output_metadata *hdr;
+	int i;
+
+	for_each_new_connector_in_state(commit, connector, state, i)
+		if (state->crtc == crtc)
+			conn_state = state;
+	/* A commit without the connector keeps the connector's own state. */
+	if (!conn_state && dcp->connector && dcp->connector->base.state &&
+	    dcp->connector->base.state->crtc == crtc)
+		conn_state = dcp->connector->base.state;
+	if (!conn_state || !conn_state->hdr_output_metadata)
+		return HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	hdr = conn_state->hdr_output_metadata->data;
+	return hdr->hdmi_metadata_type1.eotf;
+}
+
+/* Only an SDR or a PQ signal, and PQ only where the timing has an element. */
+int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		       struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(commit, crtc);
+	struct dcp_display_mode *mode;
+
+	if (!crtc_state || !crtc_state->enable ||
+	    !drm_atomic_crtc_needs_modeset(crtc_state))
+		return 0;
+
+	switch (dcp_crtc_eotf(dcp, crtc, commit)) {
+	case HDMI_EOTF_TRADITIONAL_GAMMA_SDR:
+		return 0;
+	case HDMI_EOTF_SMPTE_ST2084:
+		mode = lookup_mode(dcp, &crtc_state->mode);
+		if (dcp_hdr_output_supported(dcp) && mode && mode->pq.score >= 0)
+			return 0;
+		fallthrough;
+	default:
+		return -EINVAL;
+	}
 }
 
 int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,

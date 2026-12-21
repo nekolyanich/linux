@@ -302,6 +302,35 @@ TRACE_EVENT(iomfb_vrr_floor,
 		      ((__entry->min_rate & 0xffff) * 10000) >> 16)
 );
 
+/* The EDR fields of a 13.5 panel swap: headroom H and target (16.16), nits. */
+TRACE_EVENT(iomfb_edr,
+	    TP_PROTO(struct apple_dcp *dcp, bool edr, u32 hm, u32 target,
+		     u64 nits_mn, u64 limit_mn),
+	    TP_ARGS(dcp, edr, hm, target, nits_mn, limit_mn),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(bool, edr)
+			     __field(u32, hm)
+			     __field(u32, target)
+			     __field(u64, nits_mn)
+			     __field(u64, limit_mn)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->edr = edr;
+			   __entry->hm = hm;
+			   __entry->target = target;
+			   __entry->nits_mn = nits_mn;
+			   __entry->limit_mn = limit_mn;
+	    ),
+	    TP_printk("dcp=%llx, edr=%u, H=%u.%04u, target=%u.%04u, nits=%llu.%03llu, limit=%llu.%03llu",
+		      __entry->dcp, __entry->edr,
+		      __entry->hm >> 16, ((__entry->hm & 0xffff) * 10000) >> 16,
+		      __entry->target >> 16, ((__entry->target & 0xffff) * 10000) >> 16,
+		      __entry->nits_mn / 1000, __entry->nits_mn % 1000,
+		      __entry->limit_mn / 1000, __entry->limit_mn % 1000)
+);
+
 /* A colour block of the EDR panel's input stage (fw 13.5 A437), and its status. */
 TRACE_EVENT(iomfb_edr_block,
 	    TP_PROTO(struct apple_dcp *dcp, u32 block, u32 slot, bool pq, u32 ret),

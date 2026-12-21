@@ -984,6 +984,8 @@ static void dcp_edr_prepare(struct apple_dcp *dcp,
 		dcp->edr.headroom_sent = dcp->output_edr;
 	}
 	dcp->edr.hm = !dcp->output_edr && next == DCP_EDR_UNITY ? 0 : next;
+	trace_iomfb_edr(dcp, dcp->output_edr, next, target,
+			dcp_binary64_millinits(nits), dcp_binary64_millinits(limit));
 }
 #endif
 

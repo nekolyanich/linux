@@ -103,6 +103,10 @@ struct dcp_panel {
 	int height_mm;
 	/// panel has a mini-LED backlight
 	bool has_mini_led;
+	/// EDR headroom the panel can give above SDR white, 16.16 (ADT EDRPotentialHeadroom); 0: none
+	u32 edr_headroom;
+	/// peak luminance in nits (ADT LmaxProduct); 0: unknown
+	u32 peak_nits;
 };
 
 struct apple_dcp_hw_data {

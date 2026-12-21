@@ -1309,6 +1309,32 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 
 static void dcp_dcpext_sleep_register(struct apple_dcp *dcp, bool on);
 
+/*
+ * The panel's EDR headroom (16.16) and peak (nits), the ADT backlight node's
+ * EDRPotentialHeadroom and LmaxProduct: m1n1 publishes no ADT to Linux, so
+ * they come from the DT, and for the J416 panel of a DT without them from
+ * its ADT (j416s: 16.0, 1600 nits; aurora's J416c run: the same).
+ */
+static void dcp_panel_read_edr(struct apple_dcp *dcp, struct device_node *np)
+{
+	u32 headroom = 0, peak = 0;
+
+	if (of_property_read_u32(np, "apple,edr-potential-headroom", &headroom) ||
+	    of_property_read_u32(np, "apple,peak-brightness", &peak)) {
+		if (!of_device_is_compatible(np, "apple,panel-j416"))
+			return;
+		headroom = 16 << 16;
+		peak = 1600;
+	}
+	if (headroom <= 1 << 16 || !peak)
+		return;
+	dcp->panel.edr_headroom = headroom;
+	dcp->panel.peak_nits = peak;
+	dev_info(dcp->dev, "panel EDR headroom %u.%03u, peak %u nits\n",
+		 headroom >> 16, (u32)(((u64)(headroom & 0xffff) * 1000) >> 16),
+		 peak);
+}
+
 static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 {
 	struct device_node *panel_np;
@@ -1370,6 +1396,7 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		/* use adjusted height as long as the notch is hidden */
 		of_property_read_u32(panel_np, height_prop[!dcp->notch_height],
 				     &dcp->panel.height_mm);
+		dcp_panel_read_edr(dcp, panel_np);
 
 		of_node_put(panel_np);
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;

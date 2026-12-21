@@ -948,8 +948,6 @@ static void dcp_edr_prepare(struct apple_dcp *dcp,
 		dcp->edr.resync = false;
 		return;
 	}
-	if (!dcp->brightness.dac)
-		return;
 	dcp->edr.resync = false;
 	dcp->edr.used = true;
 
@@ -1874,10 +1872,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->brightness.update = false;
 	}
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
-	if (dcp_has_panel(dcp) && has_surface) {
+	/*
+	 * A brightness-only swap (no surface) still carries SDR white in
+	 * bl_nits: it needs the EDR fields too, or the firmware scales it
+	 * by the last 1 / H. The input stage changes only with surfaces.
+	 */
+	if (dcp_has_panel(dcp) && has_surface)
 		dcp_edr_blocks_plan(dcp, rgb_slots);
+	if (dcp_has_panel(dcp) && (has_surface || carries))
 		dcp_edr_prepare(dcp, &req->swap, carries);
-	}
 #endif
 
 	if (crtc_state->color_mgmt_changed) {

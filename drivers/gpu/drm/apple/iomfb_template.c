@@ -1549,6 +1549,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
 		    req->surf[l].base.colorspace == DCP_COLORSPACE_BG_SRGB)
 			req->surf[l].base.colorspace = DCP_COLORSPACE_NATIVE;
+
+		/*
+		 * On a PQ output the compositor has already encoded RGB
+		 * surfaces for the sink: BT.2020 primaries, PQ code values.
+		 */
+		if (dcp->output_pq && !new_state->fb->format->is_yuv) {
+			req->surf[l].base.colorspace = DCP_COLORSPACE_BG_BT2020;
+			req->surf[l].base.xfer_func = DCP_XFER_FUNC_HDR;
+		}
 	}
 
 	if (!has_surface && !crtc_state->color_mgmt_changed) {

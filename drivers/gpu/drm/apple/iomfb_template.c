@@ -1578,8 +1578,11 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		/*
 		 * On a PQ output the compositor has already encoded RGB
 		 * surfaces for the sink: BT.2020 primaries, PQ code values.
+		 * The EDR panel takes them the same way (macOS 13 hands DCP its
+		 * PQ video as xfer 16 / colorspace 9); PQ wins over NATIVE.
 		 */
-		if (dcp->output_pq && !new_state->fb->format->is_yuv) {
+		if ((dcp->output_pq || dcp->output_edr) &&
+		    !new_state->fb->format->is_yuv) {
 			req->surf[l].base.colorspace = DCP_COLORSPACE_BG_BT2020;
 			req->surf[l].base.xfer_func = DCP_XFER_FUNC_HDR;
 		}

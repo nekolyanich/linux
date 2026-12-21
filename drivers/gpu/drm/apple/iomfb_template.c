@@ -604,6 +604,14 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 		}
 		if (dcp->nr_modes == 0)
 			dev_warn(dcp->dev, "TimingElements without valid modes!\n");
+		if (!dcp->main_display) {
+			unsigned int i, pq = 0;
+
+			for (i = 0; i < dcp->nr_modes; i++)
+				pq += dcp->modes[i].pq.score >= 0;
+			dev_info(dcp->dev, "%u of %u timings have a PQ element\n",
+				 pq, dcp->nr_modes);
+		}
 	} else if (!strcmp(req->key, "DisplayAttributes")) {
 		ret = parse_display_attributes(&ctx, &dcp->width_mm,
 					&dcp->height_mm);

@@ -660,15 +660,6 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 	if (best_mode != NULL)
 		best_mode->mode.type |= DRM_MODE_TYPE_PREFERRED;
 
-	if (!internal) {
-		unsigned int i, pq = 0;
-
-		for (i = 0; i < *count; i++)
-			pq += modes[i].pq.score >= 0;
-		dev_info(handle->dcp->dev, "%u of %u timings have a PQ element\n",
-			 pq, *count);
-	}
-
 	return modes;
 }
 

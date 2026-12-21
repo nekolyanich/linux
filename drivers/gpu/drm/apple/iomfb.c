@@ -349,6 +349,102 @@ static void dcpep_got_msg(struct apple_dcp *dcp, u64 message)
 		dcpep_handle_cb(dcp, ctx_id, data, length, offset);
 }
 
+/*
+ * The CTA-861 code value of a max luminance: the largest CV with
+ * 50 x 2^(CV / 32) <= @nits (50..10000), log2 taken to 1/32 by squaring.
+ */
+static u8 dcp_cta_luminance_cv(u32 nits)
+{
+	u64 m = div_u64((u64)nits << 16, 50);	/* Q16, >= 1.0 */
+	u32 n = ilog2(m) - 16, cv;
+	int i;
+
+	m >>= n;				/* Q16 in [1, 2) */
+	cv = n * 32;
+	for (i = 4; i >= 0; i--) {
+		m = (m * m) >> 16;
+		if (m >= 2 << 16) {
+			cv += 1 << i;
+			m >>= 1;
+		}
+	}
+	return min(cv, 255U);
+}
+
+/*
+ * The EDR panel has no EDID, and compositors (wlroots) offer HDR only on a
+ * connector whose EDID has BT.2020 colorimetry and PQ static metadata. Give it
+ * one that carries just that (aurora 0618cae0, ae07fd5b, 66104428, cut down):
+ * a base block with the panel's size, 10 bpc DisplayPort, Display P3
+ * primaries and no timings (DCP stays the mode source; no range descriptor,
+ * so dcp_get_modes() keeps DCP's VRR range), and a CTA block with the
+ * colorimetry (BT2020_RGB) and HDR static metadata (SDR + PQ, type 1, the
+ * panel's peak as max luminance, 1000 nits frame average).
+ */
+static const struct drm_edid *dcp_panel_edid(struct apple_dcp *dcp)
+{
+	static const u8 p3[10] = {
+		/* Display P3 x/y x1024: R .680/.320, G .265/.690, B .150/.060, D65 */
+		0x0f, 0x91, 0xae, 0x52, 0x43, 0xb0, 0x26, 0x0f, 0x50, 0x54,
+	};
+	u8 edid[2 * EDID_LENGTH] = { 0 }, *cta = edid + EDID_LENGTH, *d;
+	u32 peak = clamp(dcp->panel.peak_nits, 50U, 10000U);
+	u8 max_cv;
+	int i;
+
+	max_cv = dcp_cta_luminance_cv(peak);
+
+	memcpy(edid, (u8[]){ 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 }, 8);
+	edid[8] = 0x06;				/* "APP" */
+	edid[9] = 0x10;
+	edid[10] = 0x16;			/* product 0x0416 */
+	edid[11] = 0x04;
+	edid[17] = 33;				/* 2023 */
+	edid[18] = 1;				/* EDID 1.4 */
+	edid[19] = 4;
+	edid[20] = 0x80 | 0x30 | 0x05;		/* digital, 10 bpc, DisplayPort */
+	edid[21] = DIV_ROUND_CLOSEST(dcp->panel.width_mm, 10);
+	edid[22] = DIV_ROUND_CLOSEST(dcp->panel.height_mm, 10);
+	edid[23] = 120;				/* gamma 2.2 */
+	edid[24] = 0x00;			/* RGB 4:4:4 */
+	memcpy(edid + 25, p3, sizeof(p3));
+	for (i = 38; i < 54; i++)
+		edid[i] = 0x01;			/* no standard timings */
+	d = edid + 54;				/* display product name */
+	d[3] = 0xfc;
+	memcpy(d + 5, "Color LCD\n   ", 13);
+	for (i = 1; i < 4; i++)
+		edid[54 + 18 * i + 3] = 0x10;	/* dummy descriptors */
+	edid[126] = 1;
+
+	cta[0] = 0x02;
+	cta[1] = 0x03;
+	cta[3] = 0x80;				/* underscanned */
+	d = cta + 4;
+	*d++ = 0xe3;				/* colorimetry: BT2020_RGB */
+	*d++ = 0x05;
+	*d++ = 0x80;
+	*d++ = 0x00;
+	*d++ = 0xe6;				/* HDR static metadata */
+	*d++ = 0x06;
+	*d++ = BIT(0) | BIT(2);			/* SDR, SMPTE ST 2084 */
+	*d++ = BIT(0);				/* static metadata type 1 */
+	*d++ = max_cv;
+	*d++ = 138;				/* ~1000 nits frame average */
+	*d++ = 1;
+	cta[2] = d - cta;			/* no DTDs */
+
+	for (i = 0; i < 2; i++) {
+		u8 *b = edid + i * EDID_LENGTH, sum = 0;
+		int j;
+
+		for (j = 0; j < EDID_LENGTH - 1; j++)
+			sum += b[j];
+		b[EDID_LENGTH - 1] = -sum;
+	}
+	return drm_edid_alloc(edid, sizeof(edid));
+}
+
 int dcp_get_modes(struct drm_connector *connector)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
@@ -397,6 +493,16 @@ int dcp_get_modes(struct drm_connector *connector)
 	if (dcp->nr_modes && apple_connector->drm_edid) {
 		drm_edid_connector_update(connector, apple_connector->drm_edid);
 		av_eld_changed(dcp);
+	} else if (dcp->nr_modes && dcp_panel_edr(pdev)) {
+		/* The EDID gives no modes; keep the panel's size in mm, not cm. */
+		u32 width_mm = connector->display_info.width_mm;
+		u32 height_mm = connector->display_info.height_mm;
+		const struct drm_edid *edid = dcp_panel_edid(dcp);
+
+		drm_edid_connector_update(connector, edid);
+		drm_edid_free(edid);
+		connector->display_info.width_mm = width_mm;
+		connector->display_info.height_mm = height_mm;
 	}
 
 	/*

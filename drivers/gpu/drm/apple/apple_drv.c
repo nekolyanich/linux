@@ -27,6 +27,7 @@
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_file.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_simple_kms_helper.h>
@@ -34,6 +35,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_module.h>
 #include <drm/drm_of.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_fixed.h>
@@ -68,6 +70,81 @@ static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
 }
 
+/*
+ * Connector properties outlive the compositor that set them: after it exits
+ * the console or a boot splash would inherit HDR_OUTPUT_METADATA (PQ) and
+ * BT.2020 and have its SDR frames shown as PQ, on the panel as EDR at its
+ * peak. When a former master closes and none has taken over, take its outputs
+ * back to SDR with the commit an HDR-off from it would make. A master that
+ * only drops master for a VT switch keeps its state (aurora a0b92325).
+ */
+static void apple_drm_reset_hdr(struct drm_device *dev)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_connector_list_iter iter;
+	struct drm_atomic_commit *state;
+	struct drm_connector *conn;
+	bool changed;
+	int ret;
+
+	drm_modeset_acquire_init(&ctx, 0);
+	state = drm_atomic_commit_alloc(dev);
+	if (!state)
+		goto out_ctx;
+	state->acquire_ctx = &ctx;
+retry:
+	changed = false;
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex, &ctx);
+	if (ret)
+		goto out;
+	drm_connector_list_iter_begin(dev, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		struct drm_connector_state *cs = conn->state;
+
+		if (!cs->crtc || (!cs->hdr_output_metadata &&
+				  cs->colorspace == DRM_MODE_COLORIMETRY_DEFAULT))
+			continue;
+		cs = drm_atomic_get_connector_state(state, conn);
+		if (IS_ERR(cs)) {
+			ret = PTR_ERR(cs);
+			break;
+		}
+		drm_property_blob_put(cs->hdr_output_metadata);
+		cs->hdr_output_metadata = NULL;
+		cs->colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+		changed = true;
+	}
+	drm_connector_list_iter_end(&iter);
+	if (!ret && changed)
+		ret = drm_atomic_commit(state);
+out:
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (ret)
+		drm_warn(dev, "HDR output state kept after the DRM master left (%d)\n",
+			 ret);
+	drm_atomic_commit_put(state);
+out_ctx:
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+}
+
+static void apple_drm_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	bool unowned;
+
+	if (!file->was_master)
+		return;
+	mutex_lock(&drm->master_mutex);
+	unowned = !drm->master;
+	mutex_unlock(&drm->master_mutex);
+	if (unowned)
+		apple_drm_reset_hdr(drm);
+}
+
 static const struct drm_driver apple_drm_driver = {
 	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(apple_drm_gem_dumb_create),
 	DRM_FBDEV_DMA_DRIVER_OPS,
@@ -77,6 +154,7 @@ static const struct drm_driver apple_drm_driver = {
 	.minor			= 0,
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.fops			= &apple_fops,
+	.postclose		= apple_drm_postclose,
 };
 
 static enum drm_connector_status

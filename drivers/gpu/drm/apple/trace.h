@@ -302,6 +302,29 @@ TRACE_EVENT(iomfb_vrr_floor,
 		      ((__entry->min_rate & 0xffff) * 10000) >> 16)
 );
 
+/* A colour block of the EDR panel's input stage (fw 13.5 A437), and its status. */
+TRACE_EVENT(iomfb_edr_block,
+	    TP_PROTO(struct apple_dcp *dcp, u32 block, u32 slot, bool pq, u32 ret),
+	    TP_ARGS(dcp, block, slot, pq, ret),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(u32, block)
+			     __field(u32, slot)
+			     __field(bool, pq)
+			     __field(u32, ret)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->block = block;
+			   __entry->slot = slot;
+			   __entry->pq = pq;
+			   __entry->ret = ret;
+	    ),
+	    TP_printk("dcp=%llx, block=%#x, slot=%u, %s, ret=%u",
+		      __entry->dcp, __entry->block, __entry->slot,
+		      __entry->pq ? "pq" : "sdr", __entry->ret)
+);
+
 TRACE_EVENT(iomfb_swap_complete,
 	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id),
 	    TP_ARGS(dcp, swap_id),

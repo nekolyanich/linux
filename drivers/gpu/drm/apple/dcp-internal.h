@@ -240,6 +240,16 @@ struct apple_dcp {
 		bool resync;
 		/* edr_headroom above 1.0 was last sent */
 		bool headroom_sent;
+		/* surface slots whose input stage has the PQ curve and BT.2020 matrix */
+		u8 pq_slots;
+		/* slots of a firmware that may have lost them: restate */
+		u8 unknown_slots;
+		/* slots to write before this swap's submit, PQ or SDR */
+		u8 todo_slots;
+		bool todo_pq;
+		/* the next write of the chain: slot x 2 + (matrix) */
+		u8 todo_pos;
+		struct dcp_set_block_dcp_req *block_req;
 	} edr;
 	/*
 	 * The adaptive sync minimum (16.16 Hz) of a VRR timing on a panel that
@@ -362,6 +372,8 @@ void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
 static inline void dcp_edr_resync(struct apple_dcp *dcp)
 {
 	dcp->edr.resync = true;
+	dcp->edr.unknown_slots |= dcp->edr.pq_slots;
+	dcp->edr.pq_slots = 0;
 }
 
 int dcp_backlight_register(struct apple_dcp *dcp);

@@ -1298,6 +1298,137 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 }
 
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+/*
+ * The input stage (0) colour blocks of a surface slot, the words macOS 13
+ * writes on the panel (notes/display/panel-edr-macos.md §3): curve block 0x33
+ * (params swap, stage, channel mask R|G|B, slot) and matrix block 0x32
+ * (swap, stage, slot). PQ BT.2020 for EDR; for SDR, macOS's desktop pair
+ * (sRGB EOTF, Display P3 -> XYZ(D50)), sRGB -> XYZ(D50) on its cursor slot 3.
+ */
+#define DCP_BLOCK_MATRIX	0x32
+#define DCP_BLOCK_CURVE		0x33
+#define DCP_BLOCK_LEN		0x40
+#define DCP_BLOCK_SDR_SRGB_SLOT	3
+
+static const u32 dcp_curve_pq[] = { 1, 0, 7 };
+static const u32 dcp_curve_srgb[] = {
+	1, 0, 4, 0x4019999a, 0x3f72a76e, 0x3d558919, 0x3d9e8391, 0x3d25aee6,
+};
+static const u32 dcp_matrix_bt2020[] = {
+	1, 0, 0, 0,
+	0x3f2c6991, 0x3e29a48f, 0x3e000c6c,
+	0x3e8ede8f, 0x3f2ce3ad, 0x3d3ad0bb,
+	0xbafe00c6, 0x3cf5a0c0, 0x3f4bfe9f,
+};
+static const u32 dcp_matrix_p3[] = {
+	1, 0, 0, 0,
+	0x3f03dee6, 0x3e957de3, 0x3e20dfe1,
+	0x3e76fb09, 0x3f31364f, 0x3d885778,
+	0xba89ffc5, 0x3d2b8fb6, 0x3f48b8aa,
+};
+static const u32 dcp_matrix_srgb[] = {
+	1, 0, 0, 0,
+	0x3edf3f4f, 0x3ec52ddb, 0x3e127cec,
+	0x3e63d5c8, 0x3f37866f, 0x3d7841f0,
+	0x3c63f2a9, 0x3dc6c45e, 0x3f36c44e,
+};
+
+static void dcp_edr_block_next(struct apple_dcp *dcp);
+
+static void dcp_edr_block_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	u32 pos = (uintptr_t)cookie, slot = pos / 2, ret = *(u32 *)out;
+
+	if (ret)
+		dev_warn_ratelimited(dcp->dev, "set_block_dcp %s slot %u: %u\n",
+				     pos & 1 ? "matrix" : "curve", slot, ret);
+	trace_iomfb_edr_block(dcp, pos & 1 ? DCP_BLOCK_MATRIX : DCP_BLOCK_CURVE,
+			      slot, dcp->edr.todo_pq, ret);
+	if (pos & 1) {
+		if (dcp->edr.todo_pq)
+			dcp->edr.pq_slots |= BIT(slot);
+		else
+			dcp->edr.pq_slots &= ~BIT(slot);
+		dcp->edr.unknown_slots &= ~BIT(slot);
+	}
+	dcp_edr_block_next(dcp);
+}
+
+/*
+ * One block of the slots due before this swap, staged for it as macOS
+ * stages them between swap_start and swap_submit; then the submit, whatever
+ * the firmware answered.
+ */
+static void dcp_edr_block_next(struct apple_dcp *dcp)
+{
+	struct dcp_set_block_dcp_req *req = dcp->edr.block_req;
+	struct DCP_FW_NAME(dcp_swap_submit_req) *swap = &DCP_FW_UNION(dcp->swap);
+	u32 pos, slot;
+	const u32 *words;
+	size_t len;
+
+	for (pos = dcp->edr.todo_pos; pos < 2 * SWAP_SURFACES; pos++)
+		if (dcp->edr.todo_slots & BIT(pos / 2))
+			break;
+	if (pos >= 2 * SWAP_SURFACES || !req) {
+		dcp->edr.todo_slots = 0;
+		dcp_swap_submit(dcp, false, swap, dcp_swapped, NULL);
+		return;
+	}
+	dcp->edr.todo_pos = pos + 1;
+	slot = pos / 2;
+
+	memset(req, 0, sizeof(*req));
+	req->params[0] = swap->swap.swap_id;
+	req->params[1] = 0;
+	if (!(pos & 1)) {
+		req->block = DCP_BLOCK_CURVE;
+		req->params[2] = 7;
+		req->params[3] = slot;
+		req->param_count = 4;
+		words = dcp->edr.todo_pq ? dcp_curve_pq : dcp_curve_srgb;
+		len = dcp->edr.todo_pq ? sizeof(dcp_curve_pq) : sizeof(dcp_curve_srgb);
+	} else {
+		req->block = DCP_BLOCK_MATRIX;
+		req->params[2] = slot;
+		req->param_count = 3;
+		words = dcp->edr.todo_pq ? dcp_matrix_bt2020 :
+			slot == DCP_BLOCK_SDR_SRGB_SLOT ? dcp_matrix_srgb : dcp_matrix_p3;
+		len = sizeof(dcp_matrix_p3);
+	}
+	memcpy(req->data, words, len);
+	req->length = DCP_BLOCK_LEN;
+
+	dcp_push(dcp, false, &dcp_methods[dcpep_set_block_dcp], sizeof(*req),
+		 sizeof(u32), req, dcp_edr_block_done, (void *)(uintptr_t)pos);
+}
+
+/*
+ * The slots whose input stage this swap has to switch: those with an RGB
+ * surface into PQ while EDR is on, those in PQ back to SDR once it is off,
+ * and those of a firmware that may have lost them either way.
+ */
+static void dcp_edr_blocks_plan(struct apple_dcp *dcp, u8 rgb_slots)
+{
+	u8 slots;
+
+	if (dcp->output_edr)
+		slots = (rgb_slots | dcp->edr.unknown_slots) & ~dcp->edr.pq_slots;
+	else
+		slots = dcp->edr.pq_slots | dcp->edr.unknown_slots;
+	if (!slots || !dcp_methods[dcpep_set_block_dcp].tag[0])
+		return;
+	if (!dcp->edr.block_req)
+		dcp->edr.block_req = devm_kzalloc(dcp->dev, sizeof(*dcp->edr.block_req),
+						  GFP_KERNEL);
+	if (!dcp->edr.block_req)
+		return;
+	dcp->edr.todo_slots = slots;
+	dcp->edr.todo_pq = dcp->output_edr;
+}
+#endif
+
 static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 {
 	struct DCP_FW_NAME(dcp_swap_start_resp) *resp = data;
@@ -1305,6 +1436,13 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	DCP_FW_UNION(dcp->swap).swap.swap_id = resp->swap_id;
 
 	trace_iomfb_swap_submit(dcp, resp->swap_id);
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	if (dcp->edr.todo_slots) {
+		dcp->edr.todo_pos = 0;
+		dcp_edr_block_next(dcp);
+		return;
+	}
+#endif
 	dcp_swap_submit(dcp, false, &DCP_FW_UNION(dcp->swap), dcp_swapped, NULL);
 }
 
@@ -1567,9 +1705,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	int has_surface = 0;
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 	bool carries = false;
+	u8 rgb_slots = 0;
 #endif
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	dcp->edr.todo_slots = 0;
+#endif
 
 	/* Reset all surfaces to defaults */
 	memset(req, 0, sizeof(*req));
@@ -1661,6 +1803,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			req->surf[l].base.colorspace = DCP_COLORSPACE_BG_BT2020;
 			req->surf[l].base.xfer_func = DCP_XFER_FUNC_HDR;
 		}
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+		if (!new_state->fb->format->is_yuv)
+			rgb_slots |= BIT(l);
+#endif
 	}
 
 	if (!has_surface && !crtc_state->color_mgmt_changed) {
@@ -1726,8 +1872,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->brightness.update = false;
 	}
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
-	if (dcp_has_panel(dcp) && has_surface)
+	if (dcp_has_panel(dcp) && has_surface) {
+		dcp_edr_blocks_plan(dcp, rgb_slots);
 		dcp_edr_prepare(dcp, &req->swap, carries);
+	}
 #endif
 
 	if (crtc_state->color_mgmt_changed) {

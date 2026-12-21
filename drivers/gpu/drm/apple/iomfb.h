@@ -311,8 +311,6 @@ struct dcp_set_parameter_dcp {
 
 /* Test knob: gain (per mille) on the panel's PQ input matrix, 1000 = macOS. */
 extern unsigned int dcp_edr_pq_gain;
-/* Test knob: cap on the panel's EDR headroom H in 1/100 (0 = none). */
-extern unsigned int dcp_edr_h_cap;
 
 struct dcp_set_block_dcp_req {
 	u64 client;

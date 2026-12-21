@@ -383,6 +383,9 @@ static u8 dcp_cta_luminance_cv(u32 nits)
  */
 static const struct drm_edid *dcp_panel_edid(struct apple_dcp *dcp)
 {
+	static const u8 edid_header[8] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+	};
 	static const u8 p3[10] = {
 		/* Display P3 x/y x1024: R .680/.320, G .265/.690, B .150/.060, D65 */
 		0x0f, 0x91, 0xae, 0x52, 0x43, 0xb0, 0x26, 0x0f, 0x50, 0x54,
@@ -394,7 +397,7 @@ static const struct drm_edid *dcp_panel_edid(struct apple_dcp *dcp)
 
 	max_cv = dcp_cta_luminance_cv(peak);
 
-	memcpy(edid, (u8[]){ 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 }, 8);
+	memcpy(edid, edid_header, sizeof(edid_header));
 	edid[8] = 0x06;				/* "APP" */
 	edid[9] = 0x10;
 	edid[10] = 0x16;			/* product 0x0416 */

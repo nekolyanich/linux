@@ -1233,12 +1233,45 @@ static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 	}
 }
 
+/*
+ * After each mode set of an external display macOS 13.5 sends IOMFB
+ * parameters 3 = 1.0, then 6 = 2.0 for a PQ colour element or 1.0 for an
+ * SDR one (16.16; trace edr-d2, aurora 2bec7094). Sent here only into and
+ * out of PQ: SDR has always run without them.
+ */
+static void dcp_after_hdr_param3(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_set_parameter_dcp param = {
+		.param = IOMFBPARAM_EXT_HDR,
+		.value = { dcp->output_pq ? 0x20000 : 0x10000 },
+		.count = 1,
+	};
+
+	dcp_set_parameter_dcp(dcp, false, &param, complete_set_digital_out_mode,
+			      cookie);
+}
+
+static void dcp_after_mode_set(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_set_parameter_dcp param = {
+		.param = IOMFBPARAM_EXT_3,
+		.value = { 0x10000 },
+		.count = 1,
+	};
+
+	if (!dcp->hdr_params) {
+		complete_set_digital_out_mode(dcp, out, cookie);
+		return;
+	}
+	dcp_set_parameter_dcp(dcp, false, &param, dcp_after_hdr_param3, cookie);
+}
+
 /* DCP applies Adaptive Sync changes when the display mode is reselected. */
 static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 				     void *cookie)
 {
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
-				 complete_set_digital_out_mode, cookie);
+				 dcp_after_mode_set, cookie);
 }
 
 static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 min_vrr,
@@ -1268,7 +1301,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_display_mode *mode;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode *cmode = NULL;
-	bool vrr;
+	u32 color_mode_id;
+	bool vrr, pq;
 	int ret;
 
 	mode = lookup_mode(dcp, &crtc_state->mode);
@@ -1278,11 +1312,17 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
+	/* An HDR commit scans out through the timing's PQ element. */
+	pq = dcp->pq_requested && mode->pq.score >= 0;
+	color_mode_id = pq ? mode->pq.id : mode->color_mode_id;
+
 	dev_info(dcp->dev,
-		 "set_digital_out_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
-		 mode->color_mode_id, mode->timing_mode_id,
+		 "set_digital_out_mode(color:%d timing:%d%s) " DRM_MODE_FMT "\n",
+		 color_mode_id, mode->timing_mode_id, pq ? " pq" : "",
 		 DRM_MODE_ARG(&crtc_state->mode));
-	if (mode->color_mode_id == mode->sdr_rgb.id)
+	if (pq)
+		cmode = &mode->pq;
+	else if (mode->color_mode_id == mode->sdr_rgb.id)
 		cmode = &mode->sdr_rgb;
 	else if (mode->color_mode_id == mode->sdr_444.id)
 		cmode = &mode->sdr_444;
@@ -1298,9 +1338,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			cmode->range, mode->vrr);
 
 	dcp->mode = (struct dcp_set_digital_out_mode_req){
-		.color_mode_id = mode->color_mode_id,
+		.color_mode_id = color_mode_id,
 		.timing_mode_id = mode->timing_mode_id
 	};
+	dcp->hdr_params = pq || dcp->output_pq;
+	dcp->output_pq = pq;
 
 	/* Built-in ProMotion panels require timestamps even in fixed-120 mode. */
 	dcp->use_timestamps = mode->vrr && dcp->main_display;
@@ -1333,7 +1375,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		dcp_set_adaptive_sync(dcp, vrr ? mode->min_vrr : 0, cookie);
 	else
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
-					 complete_set_digital_out_mode, cookie);
+					 dcp_after_mode_set, cookie);
 
 	/*
 	 * The DCP firmware has an internal timeout of ~8 seconds for

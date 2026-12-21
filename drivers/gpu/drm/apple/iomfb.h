@@ -52,6 +52,9 @@ enum dcpep_type {
  * behaviour at runtime.
  */
 enum iomfb_parameter {
+	/* sent by macOS 13.5 after each external mode set, see dcp_after_mode_set() */
+	IOMFBPARAM_EXT_3 = 3,
+	IOMFBPARAM_EXT_HDR = 6,
 	IOMFBPARAM_ADAPTIVE_SYNC = 14,
 };
 

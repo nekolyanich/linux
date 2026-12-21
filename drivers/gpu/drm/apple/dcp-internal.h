@@ -218,6 +218,12 @@ struct apple_dcp {
 	bool use_timestamps;
 	/* adaptive sync is on at the current mode */
 	bool vrr_enabled;
+	/* the compositor asks a PQ signal (HDR_OUTPUT_METADATA) of the next mode set */
+	bool pq_requested;
+	/* the current mode scans out through the timing's PQ element */
+	bool output_pq;
+	/* send IOMFB parameters 3 and 6 after this mode set */
+	bool hdr_params;
 	/*
 	 * The adaptive sync minimum (16.16 Hz) of a VRR timing on a panel that
 	 * takes VRR_ENABLED live (dcp_vrr_live()): @on for VRR_ENABLED on (the

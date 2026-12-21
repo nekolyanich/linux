@@ -309,6 +309,9 @@ struct dcp_set_parameter_dcp {
  */
 #define DCP_BLOCK_DATA_MAX	0x1000
 
+/* Test knob: gain (per mille) on the panel's PQ input matrix, 1000 = macOS. */
+extern unsigned int dcp_edr_pq_gain;
+
 struct dcp_set_block_dcp_req {
 	u64 client;
 	u32 block;

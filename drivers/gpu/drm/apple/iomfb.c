@@ -34,6 +34,11 @@
 #include "parser.h"
 #include "trace.h"
 
+unsigned int dcp_edr_pq_gain = 1000;
+module_param_named(edr_pq_gain, dcp_edr_pq_gain, uint, 0644);
+MODULE_PARM_DESC(edr_pq_gain,
+		 "Test: gain in per mille on the panel's PQ input matrix (1000 = macOS, 1..1000); applies at the next HDR on");
+
 static int dcp_tx_offset(enum dcp_context_id id)
 {
 	switch (id) {

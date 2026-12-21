@@ -1312,6 +1312,23 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 #define DCP_BLOCK_SDR_SRGB_SLOT	3
 
 static const u32 dcp_curve_pq[] = { 1, 0, 7 };
+
+/* An IEEE binary32 times permille / 1000, for the dcp_edr_pq_gain test. */
+static u32 dcp_f32_scale(u32 f, u32 permille)
+{
+	u32 sign = f & 0x80000000, exp = (f >> 23) & 0xff;
+	u64 man;
+
+	if (!exp || exp == 0xff)
+		return f;
+	man = div_u64((u64)((f & 0x7fffff) | 0x800000) * permille << 20, 1000);
+	while (man < (0x800000ULL << 20)) {
+		man <<= 1;
+		if (--exp == 0)
+			return sign;
+	}
+	return sign | exp << 23 | (u32)((man >> 20) & 0x7fffff);
+}
 static const u32 dcp_curve_srgb[] = {
 	1, 0, 4, 0x4019999a, 0x3f72a76e, 0x3d558919, 0x3d9e8391, 0x3d25aee6,
 };
@@ -1418,6 +1435,16 @@ static void dcp_edr_block_next(struct apple_dcp *dcp)
 		len = sizeof(dcp_matrix_p3);
 	}
 	memcpy(req->data, words, len);
+	if (dcp->edr.todo_pq && req->block == DCP_BLOCK_MATRIX &&
+	    dcp_edr_pq_gain && dcp_edr_pq_gain < 1000) {
+		u32 *m = (u32 *)req->data;
+		int i;
+
+		for (i = 4; i < 13; i++)
+			m[i] = dcp_f32_scale(m[i], dcp_edr_pq_gain);
+		dev_info(dcp->dev, "EDR PQ matrix slot %u gain %u/1000: m00 %08x\n",
+			 slot, dcp_edr_pq_gain, m[4]);
+	}
 	req->length = DCP_BLOCK_LEN;
 
 	dcp_push(dcp, false, &dcp_methods[dcpep_set_block_dcp], sizeof(*req),

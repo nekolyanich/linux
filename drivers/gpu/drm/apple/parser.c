@@ -357,15 +357,56 @@ static int fill_color_mode(struct dcp_color_mode *color,
 	return 0;
 }
 
+/*
+ * An HDR output scans out through a PQ BT.2020 element. Prefer full range
+ * RGB, which needs no conversion, then YCbCr 4:4:4, which the processor
+ * converts the RGB surfaces to; within each, 10 bits per component, which is
+ * what an HDR framebuffer carries. 0: not a PQ element we can drive.
+ */
+static unsigned int pq_mode_rank(const struct color_mode *cmode)
+{
+	unsigned int rank;
+
+	if (cmode->eotf != DCP_EOTF_ST_2084)
+		return 0;
+	if (cmode->pixel_encoding == DCP_COLOR_FORMAT_RGB &&
+	    cmode->colorimetry == DCP_COLORIMETRY_BT2020_RGB &&
+	    cmode->dynamic_range == DCP_COLOR_YCBCR_RANGE_FULL)
+		rank = 3;
+	else if (cmode->pixel_encoding == DCP_COLOR_FORMAT_YCBCR444 &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
+		rank = 1;
+	else
+		return 0;
+	return rank + (cmode->depth == 10);
+}
+
+static void collect_pq_mode(struct dcp_color_mode *pq, unsigned int *best_rank,
+			    struct color_mode *cmode)
+{
+	struct dcp_color_mode cand = { .score = -1 };
+	unsigned int rank = pq_mode_rank(cmode);
+
+	if (!rank || rank < *best_rank || fill_color_mode(&cand, cmode))
+		return;
+	/* a better rank wins over a higher firmware score */
+	if (rank > *best_rank || cand.score > pq->score) {
+		*pq = cand;
+		*best_rank = rank;
+	}
+}
+
 static int parse_color_modes(struct dcp_parse_ctx *handle,
 			     struct dcp_display_mode *out)
 {
+	unsigned int best_pq_rank = 0;
 	struct iterator outer_it;
 	int ret = 0;
 	out->sdr_444.score = -1;
 	out->sdr_rgb.score = -1;
 	out->sdr.score = -1;
 	out->best.score = -1;
+	out->pq.score = -1;
 
 	dcp_parse_foreach_in_array(handle, outer_it) {
 		struct iterator it;
@@ -422,6 +463,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 			fill_color_mode(&out->sdr, &cmode);
 		}
 		fill_color_mode(&out->best, &cmode);
+		collect_pq_mode(&out->pq, &best_pq_rank, &cmode);
 	}
 
 	return 0;
@@ -617,6 +659,15 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 
 	if (best_mode != NULL)
 		best_mode->mode.type |= DRM_MODE_TYPE_PREFERRED;
+
+	if (!internal) {
+		unsigned int i, pq = 0;
+
+		for (i = 0; i < *count; i++)
+			pq += modes[i].pq.score >= 0;
+		dev_info(handle->dcp->dev, "%u of %u timings have a PQ element\n",
+			 pq, *count);
+	}
 
 	return modes;
 }

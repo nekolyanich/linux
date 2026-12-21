@@ -93,6 +93,8 @@ struct dcp_display_mode {
 	struct dcp_color_mode sdr_444;
 	struct dcp_color_mode sdr;
 	struct dcp_color_mode best;
+	/* the timing's PQ BT.2020 element for an HDR output, score -1 if none */
+	struct dcp_color_mode pq;
 	bool vrr;
 };
 

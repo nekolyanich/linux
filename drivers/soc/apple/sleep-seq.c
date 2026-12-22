@@ -808,7 +808,7 @@ static uint aseq_feed_left;
 #define ASEQ_FEED_AHEAD_S	10
 static void __iomem *aseq_aon_misc;
 static bool aseq_feed_armed;		/* this sleep runs smc_feed: set at .begin, cleared at PM_POST_SUSPEND */
-static u32 aseq_feed_first;		/* the first feed's DL, for .wake's line */
+static u32 aseq_feed_first;		/* the first feed's DL, for .wake's line; 0: no wake (a refused commit) */
 static struct hrtimer aseq_feed_timer;
 static u32 aseq_deadline(u32 secs);
 
@@ -836,6 +836,7 @@ static void aseq_feed_begin(bool mem)
 		hrtimer_setup(&aseq_feed_timer, aseq_feed_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	}
 	aseq_feed_armed = true;
+	aseq_feed_first = 0;
 	pr_info("apple-sleep: smc_feed: armed for this sleep (edge_on 14/15 skipped, +8 %#x, DL %u at .begin)\n",
 		readl(aseq_aon_misc + ASEQ_AON_MISC_08), readl(aseq_aon_misc + ASEQ_AON_MISC_DL));
 }
@@ -855,6 +856,11 @@ static void aseq_feed_start(void)
 {
 	if (!aseq_feed_armed)
 		return;
+	if (!aseq_feed_first) {
+		/* .wake after a commit refused at syscore: no cut, no wake feed, +8 and DL untouched; PM_POST_SUSPEND disarms */
+		pr_info("apple-sleep: smc_feed: no wake (the commit was refused), nothing to feed\n");
+		return;
+	}
 	aseq_feed_left = READ_ONCE(smc_feed_stall);
 	if (aseq_feed_left)
 		pr_info("apple-sleep: smc_feed: STALL (bench): %u more feeds after the wake's, then none and no disarm\n",

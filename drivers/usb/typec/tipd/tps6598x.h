@@ -315,7 +315,7 @@ struct tipd_data {
 	int (*connect)(struct tps6598x *tps, u32 status);
 	void (*probe_unplugged)(struct tps6598x *tps);
 	/* Around a suspend to RAM: tell the controller the system sleeps, and resync the port after the wake */
-	void (*s2r_enter)(struct tps6598x *tps);
+	bool (*s2r_enter)(struct tps6598x *tps);
 	void (*s2r_leave)(struct tps6598x *tps);
 };
 
@@ -396,6 +396,9 @@ struct cd321x {
 	enum cd321x_port_power port_power;
 	/* bench s2r_usbw: USBw 0x09 went out at the entry, so the wake answers it and skips the replug */
 	bool s2r_usbw_sent;
+	/* s2r_ssps=2: the port as Linux had it at the entry, compared at the wake */
+	u32 s2r_status;
+	u32 s2r_data_status;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;

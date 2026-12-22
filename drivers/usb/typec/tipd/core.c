@@ -1003,9 +1003,30 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
  * power cut the PHY, the host and the DP link were set up again by nobody, which left a DP monitor dark and a USB
  * device unenumerated until a real replug. tipd's s2r_ssps (default on) turns this off.
  */
-static bool s2r_ssps = true;
-module_param(s2r_ssps, bool, 0444);
-MODULE_PARM_DESC(s2r_ssps, "Around a suspend to RAM: SSPS 3 before, SSPS 0 and a port resync after (cd321x)");
+static int s2r_ssps = 1;
+module_param(s2r_ssps, int, 0644);
+MODULE_PARM_DESC(s2r_ssps, "Around a suspend to RAM (cd321x): 0 nothing, 1 SSPS 3 before and SSPS 0 + a forced replug after, 2 as macOS: SSPS 3 before, SSPS 0 after and a replug only if the port changed");
+
+/*
+ * s2r_ssps=2 (Tanabota notes/sleep/usbc-aurora-6804-diff.md): the ports that get SSPS, by i2c address, bit (addr - 0x38).
+ * macOS 13 on the j416s bench sends it to hpm1 (0x3f), hpm2 (0x3b) and hpm5 (0x3a); hpm0 (0x38) is m1n1's debug port
+ * there, so macOS's native behaviour on it is not known.
+ */
+static unsigned int s2r_ssps_ports = BIT(0x3f - 0x38) | BIT(0x3b - 0x38) | BIT(0x3a - 0x38);
+module_param(s2r_ssps_ports, uint, 0644);
+MODULE_PARM_DESC(s2r_ssps_ports, "With s2r_ssps=2: the controllers that get SSPS, bit (i2c address - 0x38); default hpm1/hpm2/hpm5");
+
+static bool cd321x_s2r_port(struct tps6598x *tps)
+{
+	unsigned int addr;
+
+	if (s2r_ssps != 2)
+		return true;
+	if (!i2c_verify_client(tps->dev))
+		return false;
+	addr = to_i2c_client(tps->dev)->addr;
+	return addr >= 0x38 && addr < 0x38 + 32 && (s2r_ssps_ports & BIT(addr - 0x38));
+}
 
 /*
  * Bench (Tanabota task 157, notes/sleep/m2pro-73-usb-cut-diff.md): with a USB2 stick kept on atc2, macOS sends
@@ -1030,14 +1051,18 @@ static int cd321x_s2r_usbw(struct tps6598x *tps, u8 data)
 	return ret;
 }
 
-static void cd321x_s2r_enter(struct tps6598x *tps)
+static bool cd321x_s2r_enter(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	u32 status = 0;
 	int ret;
 
+	if (!cd321x_s2r_port(tps))
+		return false;
 	cancel_delayed_work_sync(&cd321x->update_work);
 	guard(mutex)(&tps->lock);
+	cd321x->s2r_status = tps->status;
+	cd321x->s2r_data_status = tps->data_status;
 	ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
 	/* the update work after the wake puts an empty port back into its own state */
 	cd321x->port_power = CD321X_PORT_UNKNOWN;
@@ -1050,6 +1075,50 @@ static void cd321x_s2r_enter(struct tps6598x *tps)
 	if (s2r_usbw && to_i2c_client(tps->dev)->addr == 0x3b &&
 	    !tps6598x_read32(tps, TPS_REG_STATUS, &status) && (status & TPS_STATUS_PLUG_PRESENT))
 		cd321x->s2r_usbw_sent = !cd321x_s2r_usbw(tps, 0x09);
+	return true;
+}
+
+/* what tells a port that changed in the sleep from one that didn't: the plug, its side, the connections, the role */
+#define CD321X_S2R_DATA_KEPT	(TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB3_CONNECTION | \
+				 TPS_DATA_STATUS_USB_DATA_ROLE | TPS_DATA_STATUS_DP_CONNECTION | \
+				 TPS_DATA_STATUS_TBT_CONNECTION | CD321X_DATA_STATUS_USB4_CONNECTION)
+
+/*
+ * s2r_ssps=2, the wake as macOS 13 does it (W-a/W-b, 2 of 2): the port's state read again, then SSPS 0. A port
+ * that is as Linux left it (same plug, side, connections, data role and PD identity, no plug event latched) is left
+ * alone: the host keep2 kept and the DP route stay. Only an HPD level change goes to the update work, as at
+ * runtime. A changed port, or one with a plug event in the sleep, is handled as a replug (s2r_ssps=1). An empty
+ * port goes back to its own state through the update work.
+ */
+static bool cd321x_s2r_unchanged(struct tps6598x *tps, u32 status, u64 event)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	if (!(status & TPS_STATUS_PLUG_PRESENT) || (event & APPLE_CD_REG_INT_PLUG_EVENT))
+		return false;
+	if ((status ^ cd321x->s2r_status) & (TPS_STATUS_PLUG_PRESENT | TPS_STATUS_PLUG_UPSIDE_DOWN))
+		return false;
+	if ((tps->data_status ^ cd321x->s2r_data_status) & CD321X_S2R_DATA_KEPT)
+		return false;
+	if (TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD &&
+	    (tps6598x_read_partner_identity(tps) ||
+	     memcmp(&tps->partner_identity, &cd321x->cur_partner_identity, sizeof(tps->partner_identity))))
+		return false;
+	return true;
+}
+
+/* 9b5fc6c0's check, read and warn only: macOS never touches INT_MASK1 at a wake (0 of 4), and no deaf port was seen */
+static void cd321x_s2r_check_mask(struct tps6598x *tps)
+{
+	u64 mask = 0;
+	int ret;
+
+	ret = tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask);
+	if (ret || mask != tps->data->irq_mask1)
+		dev_warn(tps->dev, "s2r: INT_MASK1 at the wake %#llx (%d), set %#llx: the port may miss plug events\n",
+			 mask, ret, tps->data->irq_mask1);
+	else
+		dev_dbg(tps->dev, "s2r: INT_MASK1 kept %#llx\n", mask);
 }
 
 static void cd321x_s2r_leave(struct tps6598x *tps)
@@ -1060,6 +1129,40 @@ static void cd321x_s2r_leave(struct tps6598x *tps)
 	int ret;
 
 	guard(mutex)(&tps->lock);
+	cd321x_s2r_check_mask(tps);
+	if (s2r_ssps == 2) {
+		u32 old_data = tps->data_status;
+		bool hpd;
+
+		/* as macOS: the state first, SSPS 0 after; the events cleared only once the port is judged */
+		tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
+		if (!tps6598x_read_status(tps, &status))
+			return;
+		tps->data->read_power_status(tps);
+		tps->data->read_data_status(tps);
+		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+		if (ret)
+			dev_warn(tps->dev, "s2r: SSPS 0 failed: %d\n", ret);
+		if (event)
+			tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+		if (cd321x_s2r_unchanged(tps, status, event)) {
+			hpd = (tps->data_status ^ old_data) & CD321X_DATA_STATUS_HPD_LEVEL;
+			cd321x->port_power = CD321X_PORT_AWAKE;
+			tps->status = status;
+			dev_info(tps->dev, "s2r: back to S0 (%d), status %#x, data status %#x, events %#llx: kept, no replug%s\n",
+				 ret, status, tps->data_status, event, hpd ? ", HPD changed" : "");
+			if (hpd) {
+				cd321x_queue_status(cd321x);
+				mod_delayed_work(system_wq, &cd321x->update_work, 0);
+			}
+			return;
+		}
+		if ((status & TPS_STATUS_PLUG_PRESENT) &&
+		    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD &&
+		    tps6598x_read_partner_identity(tps))
+			tps->partner_identity = (struct usb_pd_identity) {0};
+		goto replug;
+	}
 	if (!tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event) && event)
 		tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
 	if (!tps6598x_read_status(tps, &status))
@@ -1083,6 +1186,7 @@ static void cd321x_s2r_leave(struct tps6598x *tps)
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD &&
 	    tps6598x_read_partner_identity(tps))
 		tps->partner_identity = (struct usb_pd_identity) {0};
+replug:
 	dev_info(tps->dev, "s2r: back to S0 (%d), status %#x, data status %#x, events %#llx: the port as a replug\n",
 		 ret, status, tps->data_status, event);
 	tps->status = status;
@@ -2160,10 +2264,8 @@ EXPORT_SYMBOL_GPL(tipd_remove);
 int tipd_suspend(struct tps6598x *tps)
 {
 	tps->s2r_entered = false;
-	if (s2r_ssps && tps->data->s2r_enter && pm_suspend_target_state == PM_SUSPEND_MEM) {
-		tps->data->s2r_enter(tps);
-		tps->s2r_entered = true;
-	}
+	if (s2r_ssps && tps->data->s2r_enter && pm_suspend_target_state == PM_SUSPEND_MEM)
+		tps->s2r_entered = tps->data->s2r_enter(tps);
 
 	if (tps->wakeup) {
 		disable_irq(tps->irq);
@@ -2185,13 +2287,14 @@ int tipd_resume(struct tps6598x *tps)
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)
-		return ret;
+		goto s2r;
 
 	if (ret == TPS_MODE_PTCH) {
 		ret = tps->data->init(tps);
 		if (ret)
-			return ret;
+			goto s2r;
 	}
+	ret = 0;
 
 	if (tps->wakeup) {
 		disable_irq_wake(tps->irq);
@@ -2201,10 +2304,16 @@ int tipd_resume(struct tps6598x *tps)
 		msleep(TPS_SETUP_MS);
 	}
 
+s2r:
+	/* also after a failed mode read or init: a controller told S3 is not left there (#7099's shape, ours) */
 	if (tps->s2r_entered) {
 		tps->s2r_entered = false;
+		if (ret)
+			dev_warn(tps->dev, "s2r: resume failed (%d), the wake's SSPS 0 tried all the same\n", ret);
 		tps->data->s2r_leave(tps);
 	}
+	if (ret)
+		return ret;
 
 	if (!tps->irq)
 		queue_delayed_work(system_power_efficient_wq, &tps->wq_poll,

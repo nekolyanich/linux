@@ -371,6 +371,9 @@ struct apple_dcp {
 	u32 xbar_index;
 	bool xbar_selected;
 	int hdmi_hpd_irq;
+	/* the HPD irq is enabled (dcp_hpd_irq_on), and the suspend turned it off */
+	bool hdmi_hpd_irq_on;
+	bool hdmi_hpd_irq_suspended;
 };
 
 void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);

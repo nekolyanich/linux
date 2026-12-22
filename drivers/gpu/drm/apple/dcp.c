@@ -927,6 +927,29 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * The HPD irq is requested IRQF_NO_AUTOEN and first enabled once the firmware runs
+ * (dcp_wait_ready), which a crashed or timed-out start never reaches; unbind and suspend
+ * disabled it all the same. Each disable then raised its depth one more than the enables
+ * lowered it, and after a rebind HPD stayed off for good. Count it here: on and off once each.
+ */
+static void dcp_hpd_irq_on(struct apple_dcp *dcp)
+{
+	if (dcp->hdmi_hpd_irq && !dcp->hdmi_hpd_irq_on) {
+		enable_irq(dcp->hdmi_hpd_irq);
+		dcp->hdmi_hpd_irq_on = true;
+	}
+}
+
+static bool dcp_hpd_irq_off(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_hpd_irq || !dcp->hdmi_hpd_irq_on)
+		return false;
+	disable_irq(dcp->hdmi_hpd_irq);
+	dcp->hdmi_hpd_irq_on = false;
+	return true;
+}
+
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	// check HPD state before enabling the edge triggered IRQ
@@ -940,8 +963,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 			_dcp_poweroff(dcp);
 	}
 
-	if (dcp->hdmi_hpd_irq)
-		enable_irq(dcp->hdmi_hpd_irq);
+	dcp_hpd_irq_on(dcp);
 
 	return 0;
 }
@@ -1485,8 +1507,8 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 		return;
 
 	dcp_dcpext_sleep_register(dcp, false);
-	if (dcp->hdmi_hpd_irq)
-		disable_irq(dcp->hdmi_hpd_irq);
+	dcp_hpd_irq_off(dcp);
+	dcp->hdmi_hpd_irq_suspended = false;
 	/* No stale "down" for sleep-seq (rv-usb4) */
 	if (dcp->dcpext_stopped) {
 		dcp->dcpext_stopped = false;
@@ -2268,8 +2290,8 @@ static int __dcp_platform_suspend(struct device *dev)
 	if (dcp->avep)
 		av_service_disconnect(dcp);
 
+	dcp->hdmi_hpd_irq_suspended = dcp_hpd_irq_off(dcp);
 	if (dcp->hdmi_hpd_irq) {
-		disable_irq(dcp->hdmi_hpd_irq);
 		disconnected_hpd_event(dcp->connector);
 		dcp_dptx_disconnect(dcp, 0);
 	}
@@ -2302,8 +2324,9 @@ static int __dcp_platform_suspend(struct device *dev)
 		}
 		if (apple_sleep_dispext_refuses()) {
 			dev_err(dev, "dcpext sleep: not stopped, the sleep is refused\n");
-			if (dcp->hdmi_hpd_irq)
-				enable_irq(dcp->hdmi_hpd_irq);
+			if (dcp->hdmi_hpd_irq_suspended)
+				dcp_hpd_irq_on(dcp);
+			dcp->hdmi_hpd_irq_suspended = false;
 			if (dcp->avep)
 				av_service_connect(dcp);
 			return -EBUSY;
@@ -2355,8 +2378,9 @@ static int __dcp_platform_resume(struct device *dev)
 		dcp_dptx_connect(dcp, 0);
 	}
 
-	if (dcp->hdmi_hpd_irq)
-		enable_irq(dcp->hdmi_hpd_irq);
+	if (dcp->hdmi_hpd_irq_suspended)
+		dcp_hpd_irq_on(dcp);
+	dcp->hdmi_hpd_irq_suspended = false;
 
 	if (dcp->avep)
 		av_service_connect(dcp);

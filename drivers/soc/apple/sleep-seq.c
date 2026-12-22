@@ -794,11 +794,13 @@ static bool smc_feed;
 module_param(smc_feed, bool, 0644);
 MODULE_PARM_DESC(smc_feed, "the SMC's AP deadline as macOS keeps it across a sleep, in place of edge_on 14/15 (default off)");
 /*
- * Bench only (the feeder's acceptance test b): feed once at the wake, then neither the 5-s feeds nor the disarm, as a
- * wake hung after aseq_resumed would leave it; the SMC must reset the machine ~10 s after the wake
+ * Bench only (the feeder's acceptance test b), implies smc_feed: the feeder makes n - 1 of its 5-s feeds after the wake's
+ * first, then stops and never disarms, as a wake hung at that point would leave it. The SMC must then reset the machine
+ * ~10 s after the last feed; two values (1 and 7) move that reset by 30 s, which WD2's bite would not follow
  */
-static bool smc_feed_stall;
-module_param(smc_feed_stall, bool, 0644);
+static uint smc_feed_stall;
+module_param(smc_feed_stall, uint, 0644);
+static uint aseq_feed_left;
 #define ASEQ_AON_MISC_PA	0x29e2a0000ULL	/* t6020 aon-misc: +0x08 (G24), +0x2c (DL) */
 #define ASEQ_AON_MISC_08	0x08
 #define ASEQ_AON_MISC_DL	0x2c
@@ -812,6 +814,8 @@ static u32 aseq_deadline(u32 secs);
 
 static enum hrtimer_restart aseq_feed_fn(struct hrtimer *t)
 {
+	if (READ_ONCE(smc_feed_stall) && !--aseq_feed_left)
+		return HRTIMER_NORESTART;
 	writel(aseq_deadline(ASEQ_FEED_AHEAD_S), aseq_aon_misc + ASEQ_AON_MISC_DL);
 	hrtimer_forward_now(t, ktime_set(ASEQ_FEED_S, 0));
 	return HRTIMER_RESTART;
@@ -821,7 +825,7 @@ static enum hrtimer_restart aseq_feed_fn(struct hrtimer *t)
 static void aseq_feed_begin(bool mem)
 {
 	aseq_feed_armed = false;
-	if (!mem || !READ_ONCE(smc_feed))
+	if (!mem || !(READ_ONCE(smc_feed) || READ_ONCE(smc_feed_stall)))
 		return;
 	if (!aseq_aon_misc) {
 		aseq_aon_misc = ioremap_np(ASEQ_AON_MISC_PA, SZ_4K);
@@ -851,11 +855,12 @@ static void aseq_feed_start(void)
 {
 	if (!aseq_feed_armed)
 		return;
-	if (READ_ONCE(smc_feed_stall)) {
-		pr_info("apple-sleep: smc_feed: STALL (bench): fed once at the wake (DL %u), no feeds, no disarm\n",
-			aseq_feed_first);
+	aseq_feed_left = READ_ONCE(smc_feed_stall);
+	if (aseq_feed_left)
+		pr_info("apple-sleep: smc_feed: STALL (bench): %u more feeds after the wake's, then none and no disarm\n",
+			aseq_feed_left - 1);
+	if (aseq_feed_left == 1)
 		return;
-	}
 	hrtimer_start(&aseq_feed_timer, ktime_set(ASEQ_FEED_S, 0), HRTIMER_MODE_REL);
 	pr_info("apple-sleep: smc_feed: fed at the wake (+8 %#x, DL %u, first %u), every %u s until the resume ends\n",
 		readl(aseq_aon_misc + ASEQ_AON_MISC_08), readl(aseq_aon_misc + ASEQ_AON_MISC_DL),

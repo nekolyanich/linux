@@ -1497,8 +1497,6 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 	if (dcp->dp_switch)
 		dp_switch_unbind_dcp(dcp);
 
-	typec_mux_put(dcp->typec_mux);
-
 	if (dcp->avep) {
 		av_service_disconnect(dcp);
 		afk_shutdown(dcp->avep);
@@ -1571,7 +1569,11 @@ static void dcp_leave_switch(void *data)
 	dp_switch_remove_dcp(data);
 }
 
-/* the crossbar outlives appledrm: a route left selected blocks the next probe */
+/*
+ * the crossbar outlives appledrm: a route left selected blocks the next probe. The Type-C
+ * mux is taken at probe too, so it goes with the device, not with each unbind: a rebind
+ * put it a second time (as aurora 19db3947).
+ */
 static void dcp_deselect_fixed_xbar(void *data)
 {
 	struct apple_dcp *dcp = data;
@@ -1579,6 +1581,8 @@ static void dcp_deselect_fixed_xbar(void *data)
 	if (dcp->fixed_xbar_selected)
 		mux_control_deselect(dcp->fixed_xbar);
 	dcp->fixed_xbar_selected = false;
+	typec_mux_put(dcp->typec_mux);
+	dcp->typec_mux = NULL;
 }
 
 static int dcp_platform_probe(struct platform_device *pdev)

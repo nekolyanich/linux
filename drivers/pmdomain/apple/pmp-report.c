@@ -68,6 +68,10 @@ struct apple_pmp_report {
 	struct list_head entries;
 	/* CPU memory-floor owner (apple,cpu-memory-floor), else NULL */
 	struct pmp_floor *floor;
+	/* the agx_request knob: soc-device "AGX"'s request bit (-1: none), held by the user (mutex) */
+	struct mutex agx_lock;
+	int agx_bit;
+	bool agx_req;
 };
 
 /*
@@ -113,6 +117,81 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 
 #include "pmp-floor.c"
 
+/*
+ * agx_request: a bench knob holding the PS request of soc-device "AGX" (position 10 of the ADT's
+ * iop-pmp-nub soc-device table on T602x, so report bit 10). Aurora found on t6001 that with the
+ * AGX request clear the PMP keeps memory at its idle floor under GPU load (895c1acc, 241 vs
+ * 368 GB/s); on T602x its 27.2 firmware gets the request through a report entry backing the GPU's
+ * domain (607bdcfb). Here it is off unless written 1, to measure GPU bandwidth with and without.
+ * A system sleep drops it at .suspend and the resume sets it again.
+ */
+static int apple_pmp_report_agx_lookup(struct apple_pmp_report *rep)
+{
+	static const char want[8] = "AGX";
+	struct device_node *pmp;
+	const u8 *table;
+	int len, i, bit = -ENODEV;
+
+	pmp = of_parse_phandle(rep->dev->of_node, "apple,pmp-tables", 0);
+	if (!pmp)
+		return -ENODEV;
+	table = of_get_property(pmp, "apple,tunable-soc-device", &len);
+	if (table && len > 0 && !(len % PMP_FLOOR_REC_SIZE)) {
+		for (i = 0; i < len / PMP_FLOOR_REC_SIZE; i++) {
+			if (!memcmp(table + i * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME,
+				    want, sizeof(want))) {
+				bit = i;
+				break;
+			}
+		}
+	}
+	of_node_put(pmp);
+	return bit;
+}
+
+static int apple_pmp_report_agx_write(struct apple_pmp_report *rep, bool on)
+{
+	int ret = apple_pmp_report_set_state(rep, rep->agx_bit, on, false);
+
+	if (ret)
+		dev_warn(rep->dev, "AGX request bit %d %s not acknowledged (%d)\n", rep->agx_bit,
+			 on ? "set" : "clear", ret);
+	return ret;
+}
+
+static ssize_t agx_request_show(struct device *dev, struct device_attribute *a, char *buf)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u bit=%d word=%#llx\n", READ_ONCE(rep->agx_req), rep->agx_bit,
+			  readq(rep->base + rep->offsets->tgt_read));
+}
+
+static ssize_t agx_request_store(struct device *dev, struct device_attribute *a,
+				 const char *buf, size_t count)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	bool on;
+	int ret = kstrtobool(buf, &on);
+
+	if (ret)
+		return ret;
+	if (rep->agx_bit < 0)
+		return -ENODEV;
+	mutex_lock(&rep->agx_lock);
+	if (on != rep->agx_req) {
+		ret = apple_pmp_report_agx_write(rep, on);
+		if (!ret)
+			WRITE_ONCE(rep->agx_req, on);
+	}
+	mutex_unlock(&rep->agx_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(agx_request);
+
+static struct attribute *apple_pmp_report_agx_attrs[] = { &dev_attr_agx_request.attr, NULL };
+static const struct attribute_group apple_pmp_report_agx_group = { .attrs = apple_pmp_report_agx_attrs };
+
 /* The SoC's one report block, for apple_pmp_report_set() */
 static struct apple_pmp_report *apple_pmp_report_inst;
 
@@ -136,6 +215,13 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 		return PTR_ERR(rep->base);
 	rep->offsets = of_device_get_match_data(dev);
 	dev_set_drvdata(dev, rep);
+	mutex_init(&rep->agx_lock);
+	rep->agx_bit = apple_pmp_report_agx_lookup(rep);
+	if (rep->agx_bit >= 0) {
+		ret = devm_device_add_group(dev, &apple_pmp_report_agx_group);
+		if (ret)
+			return ret;
+	}
 	WRITE_ONCE(apple_pmp_report_inst, rep);
 	ret = of_platform_populate(np, NULL, NULL, dev);
 	if (ret)
@@ -236,6 +322,12 @@ static int apple_pmp_report_suspend(struct device *dev)
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
 	struct pmp_floor *f = rep ? rep->floor : NULL;
 
+	if (rep && rep->agx_bit >= 0) {
+		mutex_lock(&rep->agx_lock);
+		if (rep->agx_req)
+			apple_pmp_report_agx_write(rep, false);
+		mutex_unlock(&rep->agx_lock);
+	}
 	if (!f)
 		return 0;
 	mutex_lock(&f->lock);
@@ -254,6 +346,12 @@ static int apple_pmp_report_resume(struct device *dev)
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
 	struct pmp_floor *f = rep ? rep->floor : NULL;
 
+	if (rep && rep->agx_bit >= 0) {
+		mutex_lock(&rep->agx_lock);
+		if (rep->agx_req && apple_pmp_report_agx_write(rep, true))
+			WRITE_ONCE(rep->agx_req, false);
+		mutex_unlock(&rep->agx_lock);
+	}
 	if (!f)
 		return 0;
 	mutex_lock(&f->lock);

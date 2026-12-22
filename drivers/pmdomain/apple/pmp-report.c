@@ -5,22 +5,58 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <asm/arch_timer.h>
+#include <clocksource/arm_arch_timer.h>
+#include <linux/cpu.h>
+#include <linux/cpufreq.h>
+#include <linux/cpuhotplug.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
+#include <linux/kernel_stat.h>
+#include <linux/kstrtox.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/ratelimit.h>
+#include <linux/reboot.h>
+#include <linux/slab.h>
 #include <linux/soc/apple/pmp-report.h>
+#include <linux/suspend.h>
+#include <linux/sysfs.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+#include "pmp-floor-gov.h"
 
 #define PMP_REPORT_READY 0x1
 
+/*
+ * @floor_ordered_slots, @floor_all_clients, @floor_confirm, @floor_through_sleep_entry: the CPU
+ * memory floor (pmp-floor.c, from aurora), as aurora's per-SoC offsets set them.
+ */
 struct apple_pmp_report_offsets {
 	u32 tgt_read;
 	u32 tgt_write;
 	u32 actual;
 	u32 status;
+	bool floor_ordered_slots;
+	bool floor_all_clients;
+	bool floor_confirm;
+	bool floor_through_sleep_entry;
+};
+
+struct pmp_floor;
+
+/* A CPU's deferrable sampler while nothing is raised, see pmp_floor_queue(). */
+struct pmp_floor_idle {
+	struct delayed_work work;
+	struct pmp_floor *f;
 };
 
 struct apple_pmp_report {
@@ -30,7 +66,52 @@ struct apple_pmp_report {
 	spinlock_t lock;
 	/* the entries, for the resume (lock) */
 	struct list_head entries;
+	/* CPU memory-floor owner (apple,cpu-memory-floor), else NULL */
+	struct pmp_floor *floor;
 };
+
+/*
+ * Aurora's floor asks apple_sleep whether the PMS SRAM came back from a sleep; only its T6030
+ * provider ever says no (a PMS_SRAM power state that timed out at the wake). Our sleep-seq
+ * brings PMS_SRAM back before resume_noirq, which reads the report already, and the floor
+ * touches the report only from process context (its .suspend/.resume and freezable work):
+ * always true here, as aurora's is on T602x.
+ */
+static inline bool apple_sleep_pmp_sram_ok(void)
+{
+	return true;
+}
+
+static bool apple_pmp_report_fw_valid(const struct apple_pmp_report *rep)
+{
+	return apple_sleep_pmp_sram_ok();
+}
+
+/*
+ * Request @id on or off under the report lock; then, unless @no_ack or the PMP isn't READY,
+ * wait for its acknowledgement. The CPU memory floor's PS requests (aurora's signature).
+ */
+static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
+				      bool enable, bool no_ack)
+{
+	u64 bit_val = BIT_ULL(id), val;
+	unsigned long flags;
+
+	if (id >= 64)
+		return -EINVAL;
+	spin_lock_irqsave(&rep->lock, flags);
+	val = readq(rep->base + rep->offsets->tgt_read) & ~bit_val;
+	if (enable)
+		val |= bit_val;
+	writeq(val, rep->base + rep->offsets->tgt_write);
+	spin_unlock_irqrestore(&rep->lock, flags);
+	if (no_ack || !(readq(rep->base + rep->offsets->status) & PMP_REPORT_READY))
+		return 0;
+	return readq_poll_timeout_atomic(rep->base + rep->offsets->actual, val,
+					 !!(val & bit_val) == !!enable, 100, 50000);
+}
+
+#include "pmp-floor.c"
 
 /* The SoC's one report block, for apple_pmp_report_set() */
 static struct apple_pmp_report *apple_pmp_report_inst;
@@ -60,7 +141,15 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create child devices\n");
 
-	return 0;
+	return pmp_floor_probe(rep);
+}
+
+static void apple_pmp_report_shutdown(struct platform_device *pdev)
+{
+	struct apple_pmp_report *rep = platform_get_drvdata(pdev);
+
+	if (rep && rep->floor)
+		pmp_floor_stop(rep->floor, "shutdown");
 }
 
 struct apple_pmp_report_entry {
@@ -100,7 +189,89 @@ static int apple_pmp_report_resume_noirq(struct device *dev)
 	return 0;
 }
 
+/*
+ * The CPU memory floor across a system sleep, as aurora's pmp-report: .prepare publishes it for
+ * the entry only on SoCs with @floor_through_sleep_entry (not T602x); .suspend publishes level 0
+ * on the CPU clients (macOS's own sleep entry on J414s does) and stops sampling, before the PMP
+ * stops in its suspend_late; .resume re-asserts lost PS claims and samples again.
+ */
+static int apple_pmp_report_prepare(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f || !rep->offsets->floor_through_sleep_entry || !pm_suspend_via_firmware())
+		return 0;
+	mutex_lock(&f->lock);
+	if (f->admitted && f->enabled && !f->stopped && !f->faulted && !f->gov.raised) {
+		u64 now = ktime_get_ns();
+
+		f->gov.raised = true;
+		f->sleep_raised = true;
+		pmp_floor_raise(f, now);
+		dev_info(f->dev, "memory floor published for the sleep entry, word %#llx\n",
+			 f->word);
+	}
+	mutex_unlock(&f->lock);
+	return 0;
+}
+
+static void apple_pmp_report_complete(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f)
+		return;
+	mutex_lock(&f->lock);
+	if (f->sleep_raised) {
+		f->sleep_raised = false;
+		pmp_floor_queue(f);
+	}
+	mutex_unlock(&f->lock);
+}
+
+static int apple_pmp_report_suspend(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f)
+		return 0;
+	mutex_lock(&f->lock);
+	WRITE_ONCE(f->suspended, true);
+	f->sleep_raised = false;
+	pmp_floor_fw_enable(f, false);
+	if (f->admitted && !f->stopped)
+		pmp_floor_release(f, ktime_get_ns(), "suspend");
+	mutex_unlock(&f->lock);
+	pmp_floor_cancel(f);
+	return 0;
+}
+
+static int apple_pmp_report_resume(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f)
+		return 0;
+	mutex_lock(&f->lock);
+	WRITE_ONCE(f->suspended, false);
+	if (!f->stopped && !f->admitted && !f->why)
+		queue_delayed_work(system_freezable_power_efficient_wq, &f->start_work, 0);
+	if (f->admitted && !f->stopped)
+		pmp_floor_reclaim_ps(f);
+	pmp_floor_prime(f);
+	pmp_floor_queue(f);
+	mutex_unlock(&f->lock);
+	return 0;
+}
+
 static const struct dev_pm_ops apple_pmp_report_pm_ops = {
+	.prepare = apple_pmp_report_prepare,
+	.complete = apple_pmp_report_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_pmp_report_suspend, apple_pmp_report_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, apple_pmp_report_resume_noirq)
 };
 
@@ -111,11 +282,14 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {
 	.status = 0x10,
 };
 
+/* T602x: aurora's floor flags (EACC0, PACC0, PACC1 own SOC-DEV-DVFS entries 0-2, in order) */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	.tgt_read = 0x2000,
 	.tgt_write = 0x11000,
 	.actual = 0x2080,
 	.status = 0x10,
+	.floor_ordered_slots = true,
+	.floor_all_clients = true,
 };
 
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
@@ -150,6 +324,7 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 
 static struct platform_driver apple_pmp_report_driver = {
 	.probe = apple_pmp_report_probe,
+	.shutdown = apple_pmp_report_shutdown,
 	.driver = {
 		.name = "apple-pmp-report",
 		.of_match_table = apple_pmp_report_of_match,
@@ -160,7 +335,7 @@ static struct platform_driver apple_pmp_report_driver = {
 #define genpd_to_apple_pmp_report_entry(_genpd) \
 	container_of(_genpd, struct apple_pmp_report_entry, genpd)
 
-static int apple_pmp_report_set_state(struct generic_pm_domain *genpd, bool enable)
+static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, bool enable)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
@@ -214,12 +389,12 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_set);
 
 static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 {
-	return apple_pmp_report_set_state(genpd, true);
+	return apple_pmp_report_entry_set_state(genpd, true);
 }
 
 static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 {
-	return apple_pmp_report_set_state(genpd, false);
+	return apple_pmp_report_entry_set_state(genpd, false);
 }
 
 static int apple_pmp_report_entry_probe(struct platform_device *pdev)
@@ -247,7 +422,7 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(node, "apple,always-on")) {
 		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
-		apple_pmp_report_set_state(&ent->genpd, true);
+		apple_pmp_report_entry_set_state(&ent->genpd, true);
 	}
 
 	ent->genpd.name = name;

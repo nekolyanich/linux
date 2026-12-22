@@ -1107,7 +1107,7 @@ static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode 
 	}
 }
 
-static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
+static int __atcphy_pipehandler_lock(struct apple_atcphy *atcphy, bool quiet)
 {
 	int ret;
 	u32 reg;
@@ -1123,10 +1123,18 @@ static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
 				 reg & PIPEHANDLER_LOCK_EN, 10, PIPEHANDLER_LOCK_ACK_TIMEOUT_US);
 	if (ret) {
 		clear32(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ, 1);
-		dev_warn(atcphy->dev, "Pipehandler lock not acked.\n");
+		if (quiet)
+			dev_dbg(atcphy->dev, "Pipehandler lock not acked.\n");
+		else
+			dev_warn(atcphy->dev, "Pipehandler lock not acked.\n");
 	}
 
 	return ret;
+}
+
+static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
+{
+	return __atcphy_pipehandler_lock(atcphy, false);
 }
 
 static int atcphy_pipehandler_unlock(struct apple_atcphy *atcphy)
@@ -1405,7 +1413,13 @@ static int atcphy_configure_pipehandler_usb4(struct apple_atcphy *atcphy)
 	return 0;
 }
 
-static int atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy)
+/*
+ * @cut: the park at the wake after a power cut, with dwc3 held in reset and the PHY powered off: nothing drives
+ * the PIPE, so its lock is never acked (every port, every wake, nothing plugged; Tanabota todo 229). The mux is
+ * set without the lock all the same, as on any failed lock here, so that failure is logged at debug only. A park
+ * of a running controller (usb3 power-off, dwc3 reset) still warns: there a failed lock means a live PIPE.
+ */
+static int __atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy, bool cut)
 {
 	int ret;
 
@@ -1419,8 +1433,10 @@ static int atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy)
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
 
-	ret = atcphy_pipehandler_lock(atcphy);
-	if (ret)
+	ret = __atcphy_pipehandler_lock(atcphy, cut);
+	if (ret && cut)
+		dev_dbg(atcphy->dev, "Failed to lock pipehandler after the power cut\n");
+	else if (ret)
 		dev_warn(atcphy->dev, "Failed to lock pipehandler");
 
 	/* Switch to dummy PHY */
@@ -1445,6 +1461,11 @@ static int atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy)
 		      PIPEHANDLER_DUMMY_PHY_EN);
 
 	return 0;
+}
+
+static int atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy)
+{
+	return __atcphy_configure_pipehandler_dummy(atcphy, false);
 }
 
 static int atcphy_configure_pipehandler(struct apple_atcphy *atcphy, bool host)
@@ -3696,7 +3717,7 @@ static int atcphy_keep2_wake(struct apple_atcphy *atcphy, u8 bits)
 		if (ret)
 			dev_warn(atcphy->dev, "keep2: PHY did not power down after the power cut: %d\n", ret);
 		atcphy->mode = APPLE_ATCPHY_MODE_OFF;
-		ret = atcphy_configure_pipehandler_dummy(atcphy);
+		ret = __atcphy_configure_pipehandler_dummy(atcphy, true);
 		atcphy->pipehandler_up = false;
 		if (ret) {
 			dev_warn(atcphy->dev, "keep2: fallback: the PIPE didn't park after the cut: %d\n", ret);
@@ -3871,7 +3892,7 @@ restore:
 	if (ret)
 		dev_warn(dev, "PHY did not power down after the power cut: %d\n", ret);
 	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
-	ret = atcphy_configure_pipehandler_dummy(atcphy);
+	ret = __atcphy_configure_pipehandler_dummy(atcphy, true);
 	if (ret)
 		dev_warn(dev, "Failed to park the PIPE after the power cut: %d\n", ret);
 	atcphy->pipehandler_up = false;

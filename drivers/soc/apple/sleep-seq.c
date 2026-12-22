@@ -34,6 +34,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel_stat.h>
@@ -777,6 +778,91 @@ static uint edge_on;
 module_param(edge_on, uint, 0644);
 MODULE_PARM_DESC(edge_on, "bench: PS words to macOS's commit state after C12: 1 GPIO, 2 SIO_CPU, 4 PMS/DEBUG_SWITCH PS_MIN, 8 SIO children off, 16 AFNC2 LW1/LS/IOA off, 32 SIO_CPU and SIO off, 64 SIO children on as macOS, 128 perf-regs[8] enables as macOS, 256 start the perf-regs[8] counters at .begin, 512 asio fabric words 0x8004 -> 0x4 as macOS, 1024/2048 SIO/SEP axi2af bridge tunables, 4096 APCIE AUTO, DWI and UART1-6 as macOS, 8192 EDPRCR <- 0 on every core, 16384 aon-misc+8 <- 0 before commit 1, 32768 the SMC deadline <- 0 before commit 1, 65536 nub-spmi0 PMU/btm source enables as macOS, 131072 nub-spmi0 NOTIFY_ENABLE as macOS, 262144 no alarm read-back before commit 2, 524288 nub-spmi1 NOTIFY_ENABLE as macOS");
 #define SEQ_PS_EDGE_VAL(bit, word, actual)	((u64)(bit) << 40 | SEQ_PS_SET_VAL(word, actual))
+
+/*
+ * The SMC's AP deadline, as macOS keeps it across a sleep (Tanabota notes/sleep/smc-deadline-words-macos-vs-linux.md).
+ * aon-misc+0x08 (G24) and the deadline DL (+0x2c: seconds of real time, 0 = off; m1n1 zeroes DL at boot). With +0x08 = 4
+ * the SMC resets the machine after a wake unless the AP feeds DL (bench H12: 0xe3 2/2; H13: fed, 8/8 sleeps clean).
+ * macOS: +0x08 = 4 and DL armed at its edge (pd252 #11, C3); at the wake +0x08 <- 4 and DL <- uptime + 10 at +65/95 ms,
+ * then every 5 s (pd314-316, note 25 R13). Linux has no runtime feeder, so aurora writes both to 0 at the edge
+ * (edge_on 14/15). smc_feed=1 does macOS's instead, scoped to the sleep: runtime stays as m1n1 leaves it (both 0);
+ * the edge keeps APDL's 4 and the table's DL (edge_on 14/15 skipped); aseq_resumed writes +0x08 <- 4 and the first feed
+ * before anything else resumes; an hrtimer feeds DL every 5 s from .wake (right after syscore resume, before any
+ * device's noirq resume); PM_POST_SUSPEND (the abort path too) stops it and writes both back to 0.
+ */
+static bool smc_feed;
+module_param(smc_feed, bool, 0644);
+MODULE_PARM_DESC(smc_feed, "the SMC's AP deadline as macOS keeps it across a sleep, in place of edge_on 14/15 (default off)");
+#define ASEQ_AON_MISC_PA	0x29e2a0000ULL	/* t6020 aon-misc: +0x08 (G24), +0x2c (DL) */
+#define ASEQ_AON_MISC_08	0x08
+#define ASEQ_AON_MISC_DL	0x2c
+#define ASEQ_FEED_S		5
+#define ASEQ_FEED_AHEAD_S	10
+static void __iomem *aseq_aon_misc;
+static bool aseq_feed_armed;		/* this sleep runs smc_feed: set at .begin, cleared at PM_POST_SUSPEND */
+static u32 aseq_feed_first;		/* the first feed's DL, for .wake's line */
+static struct hrtimer aseq_feed_timer;
+static u32 aseq_deadline(u32 secs);
+
+static enum hrtimer_restart aseq_feed_fn(struct hrtimer *t)
+{
+	writel(aseq_deadline(ASEQ_FEED_AHEAD_S), aseq_aon_misc + ASEQ_AON_MISC_DL);
+	hrtimer_forward_now(t, ktime_set(ASEQ_FEED_S, 0));
+	return HRTIMER_RESTART;
+}
+
+/* .begin, process context */
+static void aseq_feed_begin(bool mem)
+{
+	aseq_feed_armed = false;
+	if (!mem || !READ_ONCE(smc_feed))
+		return;
+	if (!aseq_aon_misc) {
+		aseq_aon_misc = ioremap_np(ASEQ_AON_MISC_PA, SZ_4K);
+		if (!aseq_aon_misc) {
+			pr_err("apple-sleep: smc_feed: aon-misc not mapped, edge_on 14/15 as set\n");
+			return;
+		}
+		hrtimer_setup(&aseq_feed_timer, aseq_feed_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	}
+	aseq_feed_armed = true;
+	pr_info("apple-sleep: smc_feed: armed for this sleep (edge_on 14/15 skipped, +8 %#x, DL %u at .begin)\n",
+		readl(aseq_aon_misc + ASEQ_AON_MISC_08), readl(aseq_aon_misc + ASEQ_AON_MISC_DL));
+}
+
+/* aseq_resumed: cpu0, interrupts off, before syscore and any device resume */
+static void aseq_feed_wake(void)
+{
+	if (!aseq_feed_armed)
+		return;
+	writel(4, aseq_aon_misc + ASEQ_AON_MISC_08);
+	aseq_feed_first = aseq_deadline(ASEQ_FEED_AHEAD_S);
+	writel(aseq_feed_first, aseq_aon_misc + ASEQ_AON_MISC_DL);
+}
+
+/* .wake: interrupts on, timekeeping resumed, before dpm_resume_noirq */
+static void aseq_feed_start(void)
+{
+	if (!aseq_feed_armed)
+		return;
+	hrtimer_start(&aseq_feed_timer, ktime_set(ASEQ_FEED_S, 0), HRTIMER_MODE_REL);
+	pr_info("apple-sleep: smc_feed: fed at the wake (+8 %#x, DL %u, first %u), every %u s until the resume ends\n",
+		readl(aseq_aon_misc + ASEQ_AON_MISC_08), readl(aseq_aon_misc + ASEQ_AON_MISC_DL),
+		aseq_feed_first, ASEQ_FEED_S);
+}
+
+/* PM_POST_SUSPEND, after a wake or an abort: back to the runtime state, both 0 */
+static void aseq_feed_end(void)
+{
+	if (!aseq_feed_armed)
+		return;
+	hrtimer_cancel(&aseq_feed_timer);
+	writel(0, aseq_aon_misc + ASEQ_AON_MISC_DL);
+	writel(0, aseq_aon_misc + ASEQ_AON_MISC_08);
+	aseq_feed_armed = false;
+	pr_info("apple-sleep: smc_feed: disarmed (+8 %#x, DL %u)\n",
+		readl(aseq_aon_misc + ASEQ_AON_MISC_08), readl(aseq_aon_misc + ASEQ_AON_MISC_DL));
+}
 #define SEQ_PS_EDGE_BIT(val)			(((val) >> 40) & 0x1f)
 
 /* macOS's gaps on t6020 (pd252): slpa to the notice 0.4 ms, the notice to the deadline 0.3 ms, round trips included */
@@ -1451,8 +1537,12 @@ static bool aseq_op_runs(const struct apple_sleep_seq *s, const struct apple_sle
 	if (op->kind == SEQ_PMU_RTC_NOW && op->group == SEQ_G_PMU && (s->groups & SEQ_G_SPMIIDLE))
 		return false;
 
-	if (op->kind == SEQ_PS_EDGE || op->kind == SEQ_EDGE_SET32 || op->kind == SEQ_EDGE_W32)
+	if (op->kind == SEQ_PS_EDGE || op->kind == SEQ_EDGE_SET32 || op->kind == SEQ_EDGE_W32) {
+		/* smc_feed: the SMC-read words stay as macOS's edge has them (+8 = 4, DL armed) */
+		if (aseq_feed_armed && (SEQ_PS_EDGE_BIT(op->val) == 14 || SEQ_PS_EDGE_BIT(op->val) == 15))
+			return false;
 		return edge_on & BIT(SEQ_PS_EDGE_BIT(op->val));
+	}
 	return op->group & s->groups;
 }
 
@@ -2940,6 +3030,7 @@ static int aseq_begin(suspend_state_t state)
 
 	apple_spmi_boot_crumb(READ_ONCE(aseq_disp0_bound) ? ASEQ_CRUMB_BEGIN : ASEQ_CRUMB_BEGIN_NODCP);
 
+	aseq_feed_begin(state == PM_SUSPEND_MEM && s->soc == &t6020_sleep_seq);
 	s->resumed = false;
 	s->groups = aseq_groups();
 	WRITE_ONCE(aseq_core_groups, s->groups);
@@ -3217,6 +3308,7 @@ static void aseq_resumed(struct apple_sleep_seq *s)
 	aseq_bench_mark_tag(SEQ_RESUME_MAGIC | 1);
 	dcache_inval_poc((unsigned long)s->mbox, (unsigned long)(s->mbox + 1));
 	resumes = READ_ONCE(s->mbox->resumes);
+	aseq_feed_wake();
 	aseq_wake_pmu();
 	if (wake_pmu & ASEQ_WAKE_PMU_STAGE0) {
 		stage = 0;
@@ -3417,6 +3509,7 @@ static int aseq_enter(suspend_state_t state)
 
 static void aseq_wake(void)
 {
+	aseq_feed_start();
 	aseq_resume_mark(apple_sleep_seq, 6, num_online_cpus());
 	if (apple_sleep_seq)
 		aseq_slc_wake(apple_sleep_seq);
@@ -3575,6 +3668,8 @@ static int aseq_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		aseq_cpu_check("pre");
 	if (action == PM_SUSPEND_PREPARE && s && (READ_ONCE(hybrid) & ASEQ_HYBRID_ENTRY_PSTATE))
 		aseq_entry_pstate();
+	if (action == PM_POST_SUSPEND)
+		aseq_feed_end();
 	if (action == PM_POST_SUSPEND && s && s->resumed && resume == 2) {
 		aseq_resume_mark(s, 9, 0);
 		if (READ_ONCE(hybrid) & ASEQ_HYBRID_AOP_SPMI_AWAKE)

@@ -1479,6 +1479,44 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_quiesce);
 
+/*
+ * A co-processor told that the AP is idle and then left by a reset with no wake answers neither INIT
+ * nor a quiesce from the next owner, but still takes AP power ON (T6020 SMC after MBSE = slpa and AP
+ * IDLE). Bring it to where a boot chain leaves it, AP and IOP quiesced, so that the next wake's INIT
+ * and AP ON are valid transitions. Only for a wake that got no answer at all: a co-processor whose AP
+ * state is already ON crashes on another AP ON (T6020 SMC: "Invalid AP power"), so AP ON is sent only
+ * when no power state was acknowledged, and AP is quiesced again before anything else. The IOP quiesce
+ * may go unanswered (seen on the T6020 SMC); the wake that follows answers for it.
+ */
+int apple_rtkit_unstick(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	if (rtk->crashed)
+		return -EIO;
+	if (rtk->iop_power_state || rtk->ap_power_state)
+		return -EBUSY;
+
+	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	if (ret)
+		return ret;
+
+	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_QUIESCED);
+	if (ret) {
+		dev_err(rtk->dev, "RTKit: AP quiesce after AP ON failed: %d; AP may be left ON\n", ret);
+		return ret;
+	}
+
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_QUIESCED);
+	if (ret && ret != -ETIME)
+		return ret;
+	if (ret)
+		dev_info(rtk->dev, "RTKit: IOP quiesce unanswered, going on\n");
+
+	return apple_rtkit_reinit(rtk);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_unstick);
+
 int apple_rtkit_wake(struct apple_rtkit *rtk)
 {
 	u64 msg;

@@ -465,6 +465,38 @@ static void apple_smc_disable_notifications(void *data)
 static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
 static void apple_smc_pm_unregister(void *data);
 
+/*
+ * An SMC told MBSE = slpa and AP IDLE, then reset with no wake (a deadline reset during a sleep's
+ * entry), answers the boot chain but not the next owner's INIT: the wake gets no acknowledgement at all
+ * (IOP 0x0, AP 0x0). AP ON brings it back; quiesced again, it takes the wake (tanabota notes/sleep/30).
+ * Never after a wake that got any acknowledgement: AP ON on an SMC whose AP is already ON crashes it.
+ */
+static bool unstick;
+module_param(unstick, bool, 0444);
+MODULE_PARM_DESC(unstick, "Bring back an SMC left asleep by a reset during a sleep (AP ON, quiesce, wake)");
+
+static int apple_smc_wake(struct apple_smc *smc)
+{
+	int ret;
+
+	ret = apple_rtkit_wake(smc->rtk);
+	if (ret != -ETIME || !unstick)
+		return ret;
+
+	ret = apple_rtkit_unstick(smc->rtk);
+	if (ret == -EBUSY)
+		return -ETIME;	/* it answered part of the wake: not this state */
+	if (ret) {
+		dev_err(smc->dev, "Failed to bring back the SMC: %d\n", ret);
+		return ret;
+	}
+	dev_warn(smc->dev, "SMC answered nothing; brought back with AP ON and a quiesce\n");
+	ret = apple_rtkit_wake(smc->rtk);
+	if (!ret)
+		dev_info(smc->dev, "SMC woke after AP ON and a quiesce\n");
+	return ret;
+}
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -487,7 +519,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(smc->rtk), "Failed to initialize RTKit");
 
 	smc->boot_stage = APPLE_SMC_BOOTING;
-	ret = apple_rtkit_wake(smc->rtk);
+	ret = apple_smc_wake(smc);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to wake up SMC");
 

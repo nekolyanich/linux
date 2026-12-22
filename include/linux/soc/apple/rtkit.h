@@ -143,6 +143,12 @@ int apple_rtkit_boot(struct apple_rtkit *rtk);
 int apple_rtkit_quiesce(struct apple_rtkit *rtk);
 
 /*
+ * Bring back a co-processor that answered no part of a wake (no power state acknowledged): AP ON,
+ * AP quiesced, IOP quiesced (may go unanswered), then reinit. -EBUSY if it acknowledged anything.
+ */
+int apple_rtkit_unstick(struct apple_rtkit *rtk);
+
+/*
  * Wake the co-processor up from hibernation mode.
  */
 int apple_rtkit_wake(struct apple_rtkit *rtk);

@@ -793,6 +793,12 @@ MODULE_PARM_DESC(edge_on, "bench: PS words to macOS's commit state after C12: 1 
 static bool smc_feed;
 module_param(smc_feed, bool, 0644);
 MODULE_PARM_DESC(smc_feed, "the SMC's AP deadline as macOS keeps it across a sleep, in place of edge_on 14/15 (default off)");
+/*
+ * Bench only (the feeder's acceptance test b): feed once at the wake, then neither the 5-s feeds nor the disarm, as a
+ * wake hung after aseq_resumed would leave it; the SMC must reset the machine ~10 s after the wake
+ */
+static bool smc_feed_stall;
+module_param(smc_feed_stall, bool, 0644);
 #define ASEQ_AON_MISC_PA	0x29e2a0000ULL	/* t6020 aon-misc: +0x08 (G24), +0x2c (DL) */
 #define ASEQ_AON_MISC_08	0x08
 #define ASEQ_AON_MISC_DL	0x2c
@@ -845,6 +851,11 @@ static void aseq_feed_start(void)
 {
 	if (!aseq_feed_armed)
 		return;
+	if (READ_ONCE(smc_feed_stall)) {
+		pr_info("apple-sleep: smc_feed: STALL (bench): fed once at the wake (DL %u), no feeds, no disarm\n",
+			aseq_feed_first);
+		return;
+	}
 	hrtimer_start(&aseq_feed_timer, ktime_set(ASEQ_FEED_S, 0), HRTIMER_MODE_REL);
 	pr_info("apple-sleep: smc_feed: fed at the wake (+8 %#x, DL %u, first %u), every %u s until the resume ends\n",
 		readl(aseq_aon_misc + ASEQ_AON_MISC_08), readl(aseq_aon_misc + ASEQ_AON_MISC_DL),
@@ -854,7 +865,7 @@ static void aseq_feed_start(void)
 /* PM_POST_SUSPEND, after a wake or an abort: back to the runtime state, both 0 */
 static void aseq_feed_end(void)
 {
-	if (!aseq_feed_armed)
+	if (!aseq_feed_armed || READ_ONCE(smc_feed_stall))
 		return;
 	hrtimer_cancel(&aseq_feed_timer);
 	writel(0, aseq_aon_misc + ASEQ_AON_MISC_DL);

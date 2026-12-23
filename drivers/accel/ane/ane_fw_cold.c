@@ -279,10 +279,12 @@ static int ane_poll32(struct ane_fw_backend *b, void __iomem *a, u32 mask, u32 w
 	ane_fw_trace(b, 'p', a, want);
 	return readl_poll_timeout(a, value, (value & mask) == want, sleep_us, timeout_us);
 }
+#if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE)	/* tanabota 7.3.4: no kexec_blocker in this tree, a module never uses it */
 static struct kexec_blocker ane_fw_kexec = {
 	.users = ATOMIC_INIT(0),
 	.reason = "ANE firmware retains private DMA mappings until hardware reset",
 };
+#endif
 
 /* Engines that park have their power held by runtime PM between requests. */
 static bool ane_fw_rpm(const struct ane_fw_backend *b)
@@ -2050,11 +2052,13 @@ static int ane_fw_retain(struct ane_fw_backend *b)
 	 * The kexec blocker takes built-in users only. A module, like the H16
 	 * backend, pins itself and refuses system sleep, but cannot veto kexec.
 	 */
+#if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE)
 	if (IS_BUILTIN(CONFIG_DRM_ACCEL_ANE)) {
 		ret = kexec_block(&ane_fw_kexec);
 		if (ret)
 			return ret;
 	}
+#endif
 	/*
 	 * The PM notifier was registered at init: registering it here, under
 	 * b->lock, would order the PM chain rwsem after b->lock, while

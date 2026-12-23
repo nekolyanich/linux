@@ -28,6 +28,10 @@
 /delete-node/ &msr1;
 /delete-node/ &msr_dart1;
 
+&ane {
+	compatible = "apple,t6020-ane";
+};
+
 &gpu {
 	compatible = "apple,agx-t6020", "apple,agx-g14x", "apple,agx-g14s";
 

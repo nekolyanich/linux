@@ -1154,6 +1154,9 @@ impl GpuManager::ver {
             .with(|raw, _inner| raw.pending_submissions.fetch_add(1, Ordering::Acquire));
 
         mod_dev_dbg!(self.dev, "OP start (pending: {})\n", val + 1);
+        // SAFETY: No arguments, any context; counts the operation for the PMP's AGX request (agx_request auto) and
+        // does nothing else. The guard right below makes the matching end call on every path, a failed kick too.
+        unsafe { kernel::bindings::apple_pmp_agx_activity_begin() };
         // The guard first: a failed kick drops it, so pending_submissions goes back down.
         let guard = OpGuard(self.clone());
         self.kick_firmware()?;
@@ -1645,5 +1648,7 @@ impl GpuManagerPriv for GpuManager::ver {
             .with(|raw, _inner| raw.pending_submissions.fetch_sub(1, Ordering::Release));
 
         mod_dev_dbg!(self.dev, "OP end (pending: {})\n", val - 1);
+        // SAFETY: No arguments, any context; pairs with the begin call in start_op().
+        unsafe { kernel::bindings::apple_pmp_agx_activity_end() };
     }
 }

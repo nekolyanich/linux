@@ -12,6 +12,9 @@ int apple_pmp_report_set(unsigned int id, bool enable);
 void apple_pmp_floor_gpu_activity(bool busy);
 void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns,
 				unsigned int pct);
+/* GPU operations in flight, for the AGX request's auto mode (drm/asahi's start_op/end_op); any context */
+void apple_pmp_agx_activity_begin(void);
+void apple_pmp_agx_activity_end(void);
 #else
 static inline int apple_pmp_report_set(unsigned int id, bool enable)
 {
@@ -24,6 +27,14 @@ static inline void apple_pmp_floor_gpu_activity(bool busy)
 
 static inline void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns,
 					       unsigned int pct)
+{
+}
+
+static inline void apple_pmp_agx_activity_begin(void)
+{
+}
+
+static inline void apple_pmp_agx_activity_end(void)
 {
 }
 #endif

@@ -10,6 +10,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpuhotplug.h>
+#include <linux/devm-helpers.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kernel_stat.h>
@@ -32,6 +33,7 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
+#include "pmp-agx-busy.h"
 #include "pmp-floor-gov.h"
 
 #define PMP_REPORT_READY 0x1
@@ -68,10 +70,20 @@ struct apple_pmp_report {
 	struct list_head entries;
 	/* CPU memory-floor owner (apple,cpu-memory-floor), else NULL */
 	struct pmp_floor *floor;
-	/* the agx_request knob: soc-device "AGX"'s request bit (-1: none), held by the user (mutex) */
+	/* soc-device "AGX"'s request bit (-1: none); agx_lock covers the mode, agx_req and the writes */
 	struct mutex agx_lock;
 	int agx_bit;
 	bool agx_req;
+	enum { AGX_MODE_OFF, AGX_MODE_AUTO, AGX_MODE_ON } agx_mode;
+	/* the auto mode's vote: GPU activity edges (vote_lock, any context), decided in vote_work */
+	spinlock_t vote_lock;
+	unsigned int inflight;
+	u64 busy_ns, edge_ns, win_ns;
+	u64 last_above_ns, resume_ns;
+	unsigned int last_pct;
+	bool vote_suspended;
+	struct delayed_work vote_work;
+	u64 raises, drops, reasserts, failed;
 };
 
 /*
@@ -118,13 +130,30 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 #include "pmp-floor.c"
 
 /*
- * agx_request: a bench knob holding the PS request of soc-device "AGX" (position 10 of the ADT's
- * iop-pmp-nub soc-device table on T602x, so report bit 10). Aurora found on t6001 that with the
- * AGX request clear the PMP keeps memory at its idle floor under GPU load (895c1acc, 241 vs
- * 368 GB/s); on T602x its 27.2 firmware gets the request through a report entry backing the GPU's
- * domain (607bdcfb). Here it is off unless written 1, to measure GPU bandwidth with and without.
- * A system sleep drops it at .suspend and the resume sets it again.
+ * soc-device "AGX"'s PS request (position 10 of the ADT's iop-pmp-nub soc-device table on T602x, so report bit 10).
+ * Aurora found on t6001 that with the AGX request clear the PMP keeps memory at its idle floor under GPU load
+ * (895c1acc, Joshua Warren: 241 vs 368 GB/s); on m2pro clpeak reads 153 vs 184 GB/s (Tanabota pmp-floor-port.md).
+ * agx_request (sysfs on the report device) is the mode: 0 (off, the default), 1 (on, held), auto (the vote below).
+ * A system sleep drops it at .suspend; the resume sets it again for 1, and auto waits for GPU activity.
+ *
+ * auto: modelled on aurora 895c1acc's t6001 activity vote, which raises on any GPU operation in flight and drops
+ * 250 ms after the last one. That holds the request through light work too (60 Hz compositing never leaves a 250 ms
+ * gap), where the bandwidth buys nothing and the watts may cost, so here the busy time is integrated per window:
+ * raise when a window is busy at least agx_vote_pct percent (0: any activity, aurora's behaviour), drop when no
+ * window has been for agx_vote_idle_ms. Raises follow GPU operations, so an idle or powered-off GPU holds no vote
+ * beyond the idle time. Not checked against macOS (whether and when it sets report bit 10 under a Metal load).
  */
+#define AGX_VOTE_WINDOW_MS 50
+/* After a resume, drm/asahi's s2r may set and withdraw the bit itself (its warm restart, the AGX blip) */
+#define AGX_VOTE_RESUME_GRACE_NS (2000ULL * NSEC_PER_MSEC)
+
+static unsigned int agx_vote_pct_param = 50;
+module_param_named(agx_vote_pct, agx_vote_pct_param, uint, 0644);
+MODULE_PARM_DESC(agx_vote_pct, "agx_request auto: raise at this GPU busy percent per 50 ms window (0: any activity)");
+static unsigned int agx_vote_idle_ms_param = 250;
+module_param_named(agx_vote_idle_ms, agx_vote_idle_ms_param, uint, 0644);
+MODULE_PARM_DESC(agx_vote_idle_ms, "agx_request auto: drop after this many ms without a busy window");
+
 static int apple_pmp_report_agx_lookup(struct apple_pmp_report *rep)
 {
 	static const char want[8] = "AGX";
@@ -159,30 +188,175 @@ static int apple_pmp_report_agx_write(struct apple_pmp_report *rep, bool on)
 	return ret;
 }
 
+/* The window so far (vote_lock held): busy percent, and whether anything ran; starts the next window */
+static unsigned int agx_vote_take(struct apple_pmp_report *rep, u64 now, bool *active)
+{
+	u64 busy = rep->busy_ns;
+	unsigned int pct;
+
+	if (rep->inflight) {
+		busy += now - rep->edge_ns;
+		rep->edge_ns = now;
+	}
+	pct = agx_vote_pct(busy, now - rep->win_ns);
+	*active = busy || rep->inflight;
+	rep->busy_ns = 0;
+	rep->win_ns = now;
+	return pct;
+}
+
+static void agx_vote_work_fn(struct work_struct *w)
+{
+	struct apple_pmp_report *rep = container_of(to_delayed_work(w), struct apple_pmp_report, vote_work);
+	unsigned int thresh = READ_ONCE(agx_vote_pct_param), pct;
+	unsigned long flags;
+	bool active, above, more;
+	u64 now;
+
+	mutex_lock(&rep->agx_lock);
+	if (rep->agx_mode != AGX_MODE_AUTO || rep->vote_suspended)
+		goto out;
+	now = ktime_get_ns();
+	spin_lock_irqsave(&rep->vote_lock, flags);
+	pct = agx_vote_take(rep, now, &active);
+	spin_unlock_irqrestore(&rep->vote_lock, flags);
+	rep->last_pct = pct;
+	above = agx_vote_above(pct, active, thresh);
+	if (above)
+		rep->last_above_ns = now;
+	switch (agx_vote_decide(rep->agx_req, above, now, rep->last_above_ns, READ_ONCE(agx_vote_idle_ms_param))) {
+	case AGX_VOTE_RAISE:
+		if (!apple_pmp_report_agx_write(rep, true)) {
+			rep->agx_req = true;
+			rep->raises++;
+		} else {
+			rep->failed++;
+		}
+		break;
+	case AGX_VOTE_DROP:
+		apple_pmp_report_agx_write(rep, false);
+		rep->agx_req = false;
+		rep->drops++;
+		break;
+	case AGX_VOTE_KEEP:
+		/* Someone else withdrew it (s2r at the wake): set it again once that is over */
+		if (rep->agx_req && above && now - rep->resume_ns > AGX_VOTE_RESUME_GRACE_NS &&
+		    !(readq(rep->base + rep->offsets->tgt_read) & BIT_ULL(rep->agx_bit))) {
+			if (!apple_pmp_report_agx_write(rep, true))
+				rep->reasserts++;
+		}
+		break;
+	}
+	spin_lock_irqsave(&rep->vote_lock, flags);
+	more = rep->agx_req || rep->inflight || rep->busy_ns;
+	spin_unlock_irqrestore(&rep->vote_lock, flags);
+	if (more)
+		queue_delayed_work(system_power_efficient_wq, &rep->vote_work,
+				   msecs_to_jiffies(AGX_VOTE_WINDOW_MS));
+out:
+	mutex_unlock(&rep->agx_lock);
+}
+
+/* The SoC's one report block, for apple_pmp_report_set() and the GPU's activity edges */
+static struct apple_pmp_report *apple_pmp_report_inst;
+
+/* Called with vote_lock held: start sampling if auto and not already */
+static void agx_vote_kick(struct apple_pmp_report *rep)
+{
+	if (READ_ONCE(rep->agx_mode) == AGX_MODE_AUTO && !READ_ONCE(rep->vote_suspended))
+		queue_delayed_work(system_power_efficient_wq, &rep->vote_work,
+				   msecs_to_jiffies(AGX_VOTE_WINDOW_MS));
+}
+
+void apple_pmp_agx_activity_begin(void)
+{
+	struct apple_pmp_report *rep = READ_ONCE(apple_pmp_report_inst);
+	unsigned long flags;
+
+	if (!rep || rep->agx_bit < 0)
+		return;
+	spin_lock_irqsave(&rep->vote_lock, flags);
+	if (!rep->inflight++) {
+		rep->edge_ns = ktime_get_ns();
+		agx_vote_kick(rep);
+	}
+	spin_unlock_irqrestore(&rep->vote_lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_begin);
+
+void apple_pmp_agx_activity_end(void)
+{
+	struct apple_pmp_report *rep = READ_ONCE(apple_pmp_report_inst);
+	unsigned long flags;
+
+	if (!rep || rep->agx_bit < 0)
+		return;
+	spin_lock_irqsave(&rep->vote_lock, flags);
+	if (rep->inflight && !--rep->inflight)
+		rep->busy_ns += ktime_get_ns() - rep->edge_ns;
+	spin_unlock_irqrestore(&rep->vote_lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_end);
+
+static const char *const agx_mode_names[] = { "0", "auto", "1" };
+
 static ssize_t agx_request_show(struct device *dev, struct device_attribute *a, char *buf)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	ssize_t n;
 
-	return sysfs_emit(buf, "%u bit=%d word=%#llx\n", READ_ONCE(rep->agx_req), rep->agx_bit,
-			  readq(rep->base + rep->offsets->tgt_read));
+	mutex_lock(&rep->agx_lock);
+	n = sysfs_emit(buf, "%s raised=%u bit=%d word=%#llx busy_pct=%u vote_pct=%u idle_ms=%u raises=%llu drops=%llu reasserts=%llu failed=%llu\n",
+		       agx_mode_names[rep->agx_mode], rep->agx_req, rep->agx_bit,
+		       readq(rep->base + rep->offsets->tgt_read), rep->last_pct, READ_ONCE(agx_vote_pct_param),
+		       READ_ONCE(agx_vote_idle_ms_param), rep->raises, rep->drops, rep->reasserts, rep->failed);
+	mutex_unlock(&rep->agx_lock);
+	return n;
 }
 
 static ssize_t agx_request_store(struct device *dev, struct device_attribute *a,
 				 const char *buf, size_t count)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	unsigned long flags;
+	int mode, ret = 0;
 	bool on;
-	int ret = kstrtobool(buf, &on);
 
-	if (ret)
-		return ret;
+	if (sysfs_streq(buf, "auto"))
+		mode = AGX_MODE_AUTO;
+	else if (!kstrtobool(buf, &on))
+		mode = on ? AGX_MODE_ON : AGX_MODE_OFF;
+	else
+		return -EINVAL;
 	if (rep->agx_bit < 0)
 		return -ENODEV;
+
+	/* The work takes agx_lock: stop it outside the lock, with the new mode already in place */
 	mutex_lock(&rep->agx_lock);
-	if (on != rep->agx_req) {
-		ret = apple_pmp_report_agx_write(rep, on);
-		if (!ret)
-			WRITE_ONCE(rep->agx_req, on);
+	WRITE_ONCE(rep->agx_mode, mode);
+	mutex_unlock(&rep->agx_lock);
+	cancel_delayed_work_sync(&rep->vote_work);
+
+	mutex_lock(&rep->agx_lock);
+	if (rep->agx_mode == mode && !rep->vote_suspended) {
+		if (mode == AGX_MODE_ON && !rep->agx_req) {
+			ret = apple_pmp_report_agx_write(rep, true);
+			if (!ret)
+				rep->agx_req = true;
+		} else if (mode == AGX_MODE_OFF && rep->agx_req) {
+			ret = apple_pmp_report_agx_write(rep, false);
+			rep->agx_req = false;
+		} else if (mode == AGX_MODE_AUTO) {
+			/* A held request stays until the vote drops it after idle_ms */
+			rep->last_above_ns = ktime_get_ns();
+			spin_lock_irqsave(&rep->vote_lock, flags);
+			rep->busy_ns = 0;
+			rep->win_ns = ktime_get_ns();
+			rep->edge_ns = rep->win_ns;
+			spin_unlock_irqrestore(&rep->vote_lock, flags);
+			queue_delayed_work(system_power_efficient_wq, &rep->vote_work,
+					   msecs_to_jiffies(AGX_VOTE_WINDOW_MS));
+		}
 	}
 	mutex_unlock(&rep->agx_lock);
 	return ret ? ret : count;
@@ -191,9 +365,6 @@ static DEVICE_ATTR_RW(agx_request);
 
 static struct attribute *apple_pmp_report_agx_attrs[] = { &dev_attr_agx_request.attr, NULL };
 static const struct attribute_group apple_pmp_report_agx_group = { .attrs = apple_pmp_report_agx_attrs };
-
-/* The SoC's one report block, for apple_pmp_report_set() */
-static struct apple_pmp_report *apple_pmp_report_inst;
 
 static int apple_pmp_report_probe(struct platform_device *pdev)
 {
@@ -216,6 +387,10 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	rep->offsets = of_device_get_match_data(dev);
 	dev_set_drvdata(dev, rep);
 	mutex_init(&rep->agx_lock);
+	spin_lock_init(&rep->vote_lock);
+	ret = devm_delayed_work_autocancel(dev, &rep->vote_work, agx_vote_work_fn);
+	if (ret)
+		return ret;
 	rep->agx_bit = apple_pmp_report_agx_lookup(rep);
 	if (rep->agx_bit >= 0) {
 		ret = devm_device_add_group(dev, &apple_pmp_report_agx_group);
@@ -324,8 +499,13 @@ static int apple_pmp_report_suspend(struct device *dev)
 
 	if (rep && rep->agx_bit >= 0) {
 		mutex_lock(&rep->agx_lock);
+		WRITE_ONCE(rep->vote_suspended, true);
+		mutex_unlock(&rep->agx_lock);
+		cancel_delayed_work_sync(&rep->vote_work);
+		mutex_lock(&rep->agx_lock);
 		if (rep->agx_req)
 			apple_pmp_report_agx_write(rep, false);
+		rep->agx_req = false;
 		mutex_unlock(&rep->agx_lock);
 	}
 	if (!f)
@@ -347,9 +527,20 @@ static int apple_pmp_report_resume(struct device *dev)
 	struct pmp_floor *f = rep ? rep->floor : NULL;
 
 	if (rep && rep->agx_bit >= 0) {
+		unsigned long flags;
+
 		mutex_lock(&rep->agx_lock);
-		if (rep->agx_req && apple_pmp_report_agx_write(rep, true))
-			WRITE_ONCE(rep->agx_req, false);
+		rep->resume_ns = ktime_get_ns();
+		if (rep->agx_mode == AGX_MODE_ON && !apple_pmp_report_agx_write(rep, true))
+			rep->agx_req = true;
+		spin_lock_irqsave(&rep->vote_lock, flags);
+		rep->busy_ns = 0;
+		rep->win_ns = rep->resume_ns;
+		rep->edge_ns = rep->resume_ns;
+		WRITE_ONCE(rep->vote_suspended, false);
+		if (rep->inflight)
+			agx_vote_kick(rep);
+		spin_unlock_irqrestore(&rep->vote_lock, flags);
 		mutex_unlock(&rep->agx_lock);
 	}
 	if (!f)

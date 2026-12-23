@@ -26,4 +26,7 @@ static inline int apple_pmgr_ps_consumer_off(struct device *consumer) { return -
 static inline int apple_pmgr_ps_consumer_on(struct device *consumer) { return -EOPNOTSUPP; }
 #endif
 
+/* Not in this tree: only aurora's ANE H16 backend calls it (never on T6020/H14). */
+static inline int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on) { return -EOPNOTSUPP; }
+
 #endif

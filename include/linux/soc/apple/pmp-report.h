@@ -28,4 +28,12 @@ static inline void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 b
 }
 #endif
 
+struct device_node;
+
+/* Not in this tree: only aurora's ANE H16 backend calls it (never on T6020/H14). */
+static inline int apple_pmp_report_wait_running(struct device_node *report_np, unsigned int timeout_ms)
+{
+	return -EOPNOTSUPP;
+}
+
 #endif

@@ -69,4 +69,10 @@ static inline int apple_dart_host_resume(struct device *dev)
 }
 #endif
 
+/* Not in this tree: only aurora's ANE H16 backend calls it (never on T6020/H14). */
+static inline int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
+{
+	return -EOPNOTSUPP;
+}
+
 #endif /* __LINUX_SOC_APPLE_DART_H__ */

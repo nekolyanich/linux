@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-obj-$(CONFIG_DRM_ACCEL_ANE) += ane.o ane_t6021.o
+# tanabota (7.3.4): ane_t6021 only (T602x/T8112, H14); ane.o (H13, M1) needs pmp-report ane helpers not in this tree
+obj-$(CONFIG_DRM_ACCEL_ANE) += ane_t6021.o
 obj-$(CONFIG_DRM_ACCEL_ANE_PM_KUNIT_TEST) += ane_pm_test.o ane_t6021_pm_test.o ane_fw_ids_test.o
 obj-$(CONFIG_DRM_ACCEL_ANE_H16_VALIDATION) += ane_h16_hwx.o ane_h16_preload.o ane_h16_load.o \
 	ane_h16_program.o ane_fw_pages.o

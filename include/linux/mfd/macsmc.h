@@ -8,6 +8,7 @@
 #ifndef _LINUX_MFD_MACSMC_H
 #define _LINUX_MFD_MACSMC_H
 
+#include <linux/notifier.h>
 #include <linux/soc/apple/rtkit.h>
 
 /**
@@ -125,6 +126,23 @@ struct apple_smc {
 	bool atomic_pending;
 	struct completion cmd_done;
 	u64 cmd_ret;
+
+	/*
+	 * apple-sleep's sequencer (native5, by function from aurora): commands poll
+	 * the mailbox (@polled) in the noirq phase, and fail once the SMC was told
+	 * the AP is idle (@ap_notified) until it is told it's on again.
+	 */
+	bool polled;
+	bool ap_notified;
+	bool sleep_seq;
+	bool sleep_warned;
+	/* PM_POST_SUSPEND: a refusal's rollback when no .complete came */
+	struct notifier_block pm_nb;
+	/* WKTP exists and is writable: a full wake writes it 0 (aurora ae550867) */
+	bool has_wktp;
+	/* Bench: the last sleep commit's slpa and AP idle notice results */
+	int seq_slpa_ret;
+	int seq_notice_ret;
 
 	struct mutex mutex;
 	spinlock_t lock;
@@ -276,5 +294,14 @@ static inline int apple_smc_write_flag_atomic(struct apple_smc *smc, smc_key key
 {
 	return apple_smc_write_u8_atomic(smc, key, state ? 1 : 0);
 }
+
+/* apple-sleep's sequencer: the SMC's sleep notices and the bench's read-only key reads */
+void apple_smc_bench_edge_keys(struct apple_smc *smc, const char *tag, bool polled);
+int apple_smc_bench_read_line(struct apple_smc *smc, const smc_key *keys, int n, char *buf, size_t size,
+			      bool polled);
+int apple_smc_sleep_seq_warn(struct apple_smc *smc);
+void apple_smc_sleep_seq_rets(struct apple_smc *smc, int *slpa, int *notice);
+int apple_smc_sleep_seq_commit(struct apple_smc *smc, unsigned int arm_us, unsigned int idle_us,
+			       bool skip_slpa);
 
 #endif

@@ -8,6 +8,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/hdmi.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
 #include <linux/module.h>
@@ -16,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
@@ -24,6 +26,7 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
+#include "av.h"
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
@@ -242,11 +245,14 @@ void dcp_hotplug(struct work_struct *work)
 	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, dcp->valid_mode, dcp->nr_modes);
 
+	/* against dcp_get_modes() and dcp_forget_edid(), on other workers */
+	mutex_lock(&connector->base.dev->mode_config.mutex);
 	if (!connector->connected) {
 		drm_edid_free(connector->drm_edid);
 		connector->drm_edid = NULL;
 		drm_edid_connector_update(&connector->base, connector->drm_edid);
 	}
+	mutex_unlock(&connector->base.dev->mode_config.mutex);
 
 	/*
 	 * DCP defers link training until we set a display mode. But we set
@@ -344,6 +350,105 @@ static void dcpep_got_msg(struct apple_dcp *dcp, u64 message)
 		dcpep_handle_cb(dcp, ctx_id, data, length, offset);
 }
 
+/*
+ * The CTA-861 code value of a max luminance: the largest CV with
+ * 50 x 2^(CV / 32) <= @nits (50..10000), log2 taken to 1/32 by squaring.
+ */
+static u8 dcp_cta_luminance_cv(u32 nits)
+{
+	u64 m = div_u64((u64)nits << 16, 50);	/* Q16, >= 1.0 */
+	u32 n = ilog2(m) - 16, cv;
+	int i;
+
+	m >>= n;				/* Q16 in [1, 2) */
+	cv = n * 32;
+	for (i = 4; i >= 0; i--) {
+		m = (m * m) >> 16;
+		if (m >= 2 << 16) {
+			cv += 1 << i;
+			m >>= 1;
+		}
+	}
+	return min(cv, 255U);
+}
+
+/*
+ * The EDR panel has no EDID, and compositors (wlroots) offer HDR only on a
+ * connector whose EDID has BT.2020 colorimetry and PQ static metadata. Give it
+ * one that carries just that (aurora 0618cae0, ae07fd5b, 66104428, cut down):
+ * a base block with the panel's size, 10 bpc DisplayPort, Display P3
+ * primaries and no timings (DCP stays the mode source; no range descriptor,
+ * so dcp_get_modes() keeps DCP's VRR range), and a CTA block with the
+ * colorimetry (BT2020_RGB) and HDR static metadata (SDR + PQ, type 1, the
+ * panel's peak as max luminance, 1000 nits frame average).
+ */
+static const struct drm_edid *dcp_panel_edid(struct apple_dcp *dcp)
+{
+	static const u8 edid_header[8] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+	};
+	static const u8 p3[10] = {
+		/* Display P3 x/y x1024: R .680/.320, G .265/.690, B .150/.060, D65 */
+		0x0f, 0x91, 0xae, 0x52, 0x43, 0xb0, 0x26, 0x0f, 0x50, 0x54,
+	};
+	u8 edid[2 * EDID_LENGTH] = { 0 }, *cta = edid + EDID_LENGTH, *d;
+	u32 peak = clamp(dcp->panel.peak_nits, 50U, 10000U);
+	u8 max_cv;
+	int i;
+
+	max_cv = dcp_cta_luminance_cv(peak);
+
+	memcpy(edid, edid_header, sizeof(edid_header));
+	edid[8] = 0x06;				/* "APP" */
+	edid[9] = 0x10;
+	edid[10] = 0x16;			/* product 0x0416 */
+	edid[11] = 0x04;
+	edid[17] = 33;				/* 2023 */
+	edid[18] = 1;				/* EDID 1.4 */
+	edid[19] = 4;
+	edid[20] = 0x80 | 0x30 | 0x05;		/* digital, 10 bpc, DisplayPort */
+	edid[21] = DIV_ROUND_CLOSEST(dcp->panel.width_mm, 10);
+	edid[22] = DIV_ROUND_CLOSEST(dcp->panel.height_mm, 10);
+	edid[23] = 120;				/* gamma 2.2 */
+	edid[24] = 0x00;			/* RGB 4:4:4 */
+	memcpy(edid + 25, p3, sizeof(p3));
+	for (i = 38; i < 54; i++)
+		edid[i] = 0x01;			/* no standard timings */
+	d = edid + 54;				/* display product name */
+	d[3] = 0xfc;
+	memcpy(d + 5, "Color LCD\n   ", 13);
+	for (i = 1; i < 4; i++)
+		edid[54 + 18 * i + 3] = 0x10;	/* dummy descriptors */
+	edid[126] = 1;
+
+	cta[0] = 0x02;
+	cta[1] = 0x03;
+	cta[3] = 0x80;				/* underscanned */
+	d = cta + 4;
+	*d++ = 0xe3;				/* colorimetry: BT2020_RGB */
+	*d++ = 0x05;
+	*d++ = 0x80;
+	*d++ = 0x00;
+	*d++ = 0xe6;				/* HDR static metadata */
+	*d++ = 0x06;
+	*d++ = BIT(0) | BIT(2);			/* SDR, SMPTE ST 2084 */
+	*d++ = BIT(0);				/* static metadata type 1 */
+	*d++ = max_cv;
+	*d++ = 138;				/* ~1000 nits frame average */
+	*d++ = 1;
+	cta[2] = d - cta;			/* no DTDs */
+
+	for (i = 0; i < 2; i++) {
+		u8 *b = edid + i * EDID_LENGTH, sum = 0;
+		int j;
+
+		for (j = 0; j < EDID_LENGTH - 1; j++)
+			sum += b[j];
+		b[EDID_LENGTH - 1] = -sum;
+	}
+	return drm_edid_alloc(edid, sizeof(edid));
+}
+
 int dcp_get_modes(struct drm_connector *connector)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
@@ -352,9 +457,21 @@ int dcp_get_modes(struct drm_connector *connector)
 
 	struct drm_device *dev = connector->dev;
 	struct drm_display_mode *mode;
+	u16 min_vfreq = 0, max_vfreq = 0;
+	bool vrr_capable = false;
 	int i;
 
 	for (i = 0; i < dcp->nr_modes; ++i) {
+		if (dcp->modes[i].vrr) {
+			u16 lo = dcp->modes[i].min_vrr >> 16;
+			u16 hi = dcp->modes[i].max_vrr >> 16;
+
+			if (!min_vfreq || lo < min_vfreq)
+				min_vfreq = lo;
+			if (hi > max_vfreq)
+				max_vfreq = hi;
+		}
+		vrr_capable |= dcp->modes[i].vrr;
 		mode = drm_mode_duplicate(dev, &dcp->modes[i].mode);
 
 		if (!mode) {
@@ -364,6 +481,7 @@ int dcp_get_modes(struct drm_connector *connector)
 
 		drm_mode_probed_add(connector, mode);
 	}
+	drm_connector_set_vrr_capable_property(connector, vrr_capable);
 
 	if (dcp->nr_modes && dcp->dcpavserv.enabled &&
 	    !apple_connector->drm_edid) {
@@ -376,8 +494,32 @@ int dcp_get_modes(struct drm_connector *connector)
 			apple_connector->drm_edid = edid;
 		}
 	}
-	if (dcp->nr_modes && apple_connector->drm_edid)
+	if (dcp->nr_modes && apple_connector->drm_edid) {
 		drm_edid_connector_update(connector, apple_connector->drm_edid);
+		av_eld_changed(dcp);
+	} else if (dcp->nr_modes && dcp_panel_edr(pdev)) {
+		/* The EDID gives no modes; keep the panel's size in mm, not cm. */
+		u32 width_mm = connector->display_info.width_mm;
+		u32 height_mm = connector->display_info.height_mm;
+		const struct drm_edid *edid = dcp_panel_edid(dcp);
+
+		drm_edid_connector_update(connector, edid);
+		drm_edid_free(edid);
+		connector->display_info.width_mm = width_mm;
+		connector->display_info.height_mm = height_mm;
+	}
+
+	/*
+	 * An internal panel has no EDID, so nothing fills in the refresh range
+	 * that userspace needs before it will drive VRR. Supply the range DCP
+	 * reported for the mode. This has to follow the EDID update, which
+	 * resets display_info.
+	 */
+	if (vrr_capable && max_vfreq &&
+	    !connector->display_info.monitor_range.max_vfreq) {
+		connector->display_info.monitor_range.min_vfreq = min_vfreq;
+		connector->display_info.monitor_range.max_vfreq = max_vfreq;
+	}
 
 	return dcp->nr_modes;
 }
@@ -408,6 +550,110 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	return lookup_mode(dcp, mode) ? MODE_OK : MODE_BAD;
 }
 
+/*
+ * PQ output has been brought up on the external DCPs of firmware 13.5
+ * (macOS 13.5 drives the U2725QE in HDR through the timing's PQ element);
+ * the panels and the other firmware keep SDR.
+ */
+static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !dcp->main_display;
+}
+
+/* The state of the connector on @crtc in @commit, or its current one. */
+static const struct drm_connector_state *
+dcp_crtc_conn_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		    struct drm_atomic_commit *commit)
+{
+	const struct drm_connector_state *conn_state = NULL;
+	struct drm_connector_state *state;
+	struct drm_connector *connector;
+	int i;
+
+	for_each_new_connector_in_state(commit, connector, state, i)
+		if (state->crtc == crtc)
+			conn_state = state;
+	/* A commit without the connector keeps the connector's own state. */
+	if (!conn_state && dcp->connector && dcp->connector->base.state &&
+	    dcp->connector->base.state->crtc == crtc)
+		conn_state = dcp->connector->base.state;
+	return conn_state;
+}
+
+/* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
+static u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			struct drm_atomic_commit *commit)
+{
+	const struct drm_connector_state *conn_state =
+		dcp_crtc_conn_state(dcp, crtc, commit);
+	const struct hdr_output_metadata *hdr;
+
+	if (!conn_state || !conn_state->hdr_output_metadata)
+		return HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	hdr = conn_state->hdr_output_metadata->data;
+	return hdr->hdmi_metadata_type1.eotf;
+}
+
+/*
+ * The EDR panel once DCP runs it as the main display: EDR on the live link,
+ * no mode set (aurora f2802e92; macOS 13 has none at the switch).
+ */
+static bool dcp_panel_edr_live(struct apple_dcp *dcp)
+{
+	return dcp->main_display && dcp_panel_edr(to_platform_device(dcp->dev));
+}
+
+/*
+ * EDR for the frames of @commit: a PQ signal in BT.2020 (aurora 10c70d09:
+ * PQ metadata alone stays SDR), on the EDR panel.
+ */
+static bool dcp_crtc_edr(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			 struct drm_atomic_commit *commit)
+{
+	const struct drm_connector_state *conn_state =
+		dcp_crtc_conn_state(dcp, crtc, commit);
+
+	return dcp_panel_edr_live(dcp) && conn_state &&
+	       conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
+	       dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084;
+}
+
+/*
+ * Only an SDR or a PQ signal, and PQ only where the timing has an element,
+ * or on the EDR panel, which takes it on any commit.
+ */
+int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		       struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(commit, crtc);
+	struct dcp_display_mode *mode;
+	u8 eotf;
+
+	if (!crtc_state || !crtc_state->enable)
+		return 0;
+
+	eotf = dcp_crtc_eotf(dcp, crtc, commit);
+	if (dcp_panel_edr(to_platform_device(dcp->dev)))
+		return eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+		       (eotf == HDMI_EOTF_SMPTE_ST2084 && dcp->main_display) ?
+		       0 : -EINVAL;
+	if (!drm_atomic_crtc_needs_modeset(crtc_state))
+		return 0;
+
+	switch (eotf) {
+	case HDMI_EOTF_TRADITIONAL_GAMMA_SDR:
+		return 0;
+	case HDMI_EOTF_SMPTE_ST2084:
+		mode = lookup_mode(dcp, &crtc_state->mode);
+		if (dcp_hdr_output_supported(dcp) && mode && mode->pq.score >= 0)
+			return 0;
+		fallthrough;
+	default:
+		return -EINVAL;
+	}
+}
+
 int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 			    struct drm_atomic_commit *commit)
 {
@@ -429,6 +675,9 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	/* ignore no mode, poweroff is handled elsewhere */
 	if (crtc_state->mode.hdisplay == 0 && crtc_state->mode.vdisplay == 0)
 		return 0;
+
+	dcp->pq_requested = dcp_hdr_output_supported(dcp) &&
+		dcp_crtc_eotf(dcp, crtc, commit) == HDMI_EOTF_SMPTE_ST2084;
 
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
@@ -481,6 +730,8 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	} else if (dcp->ch_cmd.warned_busy) {
 		dcp->ch_cmd.warned_busy = false;
 	}
+
+	dcp->output_edr = dcp_crtc_edr(dcp, crtc, commit);
 
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
@@ -546,6 +797,14 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 	dcp_send_message(dcp, IOMFB_ENDPOINT, dcpep_set_shmem(shmem_iova));
 
 	return 0;
+}
+
+/* Bench (native5): A500, the AP link drained before the DCP's AP idle; 13.5 firmware only */
+int iomfb_s2r_link_sleep(struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_13_5)
+		return -EOPNOTSUPP;
+	return iomfb_s2r_link_sleep_v13_3(dcp, false);
 }
 
 void iomfb_shutdown(struct apple_dcp *dcp)

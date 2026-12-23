@@ -867,6 +867,11 @@ static int tb_dp_xchg_caps(struct tb_tunnel *tunnel)
 	 */
 	out_rate = tb_dp_cap_get_rate(out_dp_cap);
 	out_lanes = tb_dp_cap_get_lanes(out_dp_cap);
+	if ((in->sw->quirks & QUIRK_DP_IN_MAX_HBR2) && out_rate > 5400) {
+		out_rate = 5400;
+		out_dp_cap = tb_dp_cap_set_rate(out_dp_cap, out_rate);
+		tb_tunnel_dbg(tunnel, "DP IN limited to HBR2\n");
+	}
 	bw = tb_dp_bandwidth(out_rate, out_lanes);
 	tb_tunnel_dbg(tunnel,
 		      "DP OUT maximum supported bandwidth %u Mb/s x%u = %u Mb/s\n",
@@ -1152,6 +1157,20 @@ static void tb_dp_dprx_stop(struct tb_tunnel *tunnel)
 	}
 }
 
+static void tb_dp_nhi_dp_in_enable(struct tb_port *in, bool enable)
+{
+	struct tb_nhi *nhi = in->sw->tb->nhi;
+	int ret;
+
+	if (tb_route(in->sw) || !nhi->ops || !nhi->ops->dp_in_enable)
+		return;
+
+	ret = nhi->ops->dp_in_enable(nhi, in, enable);
+	if (ret)
+		tb_port_warn(in, "failed to %s DP IN stream source: %d\n",
+			     enable ? "enable" : "disable", ret);
+}
+
 static int tb_dp_activate(struct tb_tunnel *tunnel, bool active)
 {
 	int ret;
@@ -1173,6 +1192,13 @@ static int tb_dp_activate(struct tb_tunnel *tunnel, bool active)
 			paths[TB_DP_AUX_PATH_IN]->hops[0].in_hop_index,
 			paths[TB_DP_AUX_PATH_OUT]->hops[last].next_hop_index);
 	} else {
+		/*
+		 * Tell the stream source first, while the host router is still
+		 * there: after an unplug the DP OUT adapter's router is gone
+		 * and disabling it fails, which must not leave the source
+		 * believing the tunnel is still up.
+		 */
+		tb_dp_nhi_dp_in_enable(tunnel->src_port, false);
 		tb_dp_dprx_stop(tunnel);
 		tb_dp_port_hpd_clear(tunnel->src_port);
 		tb_dp_port_set_hops(tunnel->src_port, 0, 0, 0);
@@ -1180,17 +1206,24 @@ static int tb_dp_activate(struct tb_tunnel *tunnel, bool active)
 			tb_dp_port_set_hops(tunnel->dst_port, 0, 0, 0);
 	}
 
+	/* a departed adapter must not keep the remaining one enabled */
 	ret = tb_dp_port_enable(tunnel->src_port, active);
-	if (ret)
+	if (ret && active)
 		return ret;
 
 	if (tb_port_is_dpout(tunnel->dst_port)) {
 		ret = tb_dp_port_enable(tunnel->dst_port, active);
-		if (ret)
+		if (ret && active)
 			return ret;
 	}
 
-	return active ? tb_dp_dprx_start(tunnel) : 0;
+	if (!active)
+		return 0;
+
+	/* the stream source is told only once both adapters are enabled */
+	tb_dp_nhi_dp_in_enable(tunnel->src_port, true);
+
+	return tb_dp_dprx_start(tunnel);
 }
 
 /**
@@ -1495,6 +1528,11 @@ static int tb_dp_init_video_credits(struct tb_path_hop *hop)
 {
 	struct tb_port *port = hop->in_port;
 	struct tb_switch *sw = port->sw;
+
+	if (tb_port_is_dpin(port) && (sw->quirks & QUIRK_DP_IN_NFC_BUFFERS)) {
+		hop->nfc_credits = APPLE_DP_IN_NFC_BUFFERS;
+		return 0;
+	}
 
 	if (tb_port_use_credit_allocation(port)) {
 		unsigned int nfc_credits;
@@ -2091,14 +2129,41 @@ static int tb_usb3_consumed_bandwidth(struct tb_tunnel *tunnel,
 {
 	struct tb_port *port = tb_upstream_port(tunnel->dst_port->sw);
 	int pcie_weight = tb_acpi_may_tunnel_pcie() ? TB_PCI_WEIGHT : 0;
+	int allocated_up = tunnel->allocated_up;
+	int allocated_down = tunnel->allocated_down;
+	int ret;
+
+	if (tunnel->src_port->sw->quirks & QUIRK_NO_USB3_BW_ALLOC) {
+		/*
+		 * Apple's host USB3 adapter cannot acknowledge bandwidth
+		 * allocation requests. Its software-only initial allocation is a
+		 * maximum, not bandwidth actually occupied by USB3. The device
+		 * router's USB3 UP adapter still reports consumed bandwidth; use
+		 * that live value for DP admission without limiting USB3 bulk
+		 * traffic or writing the unsupported host registers.
+		 */
+		ret = usb4_usb3_port_consumed_bandwidth(tunnel->dst_port,
+						    &allocated_up, &allocated_down);
+		if (ret) {
+			/* Preserve the conservative allocation-based estimate when
+			 * a downstream adapter lacks readable consumed counters.
+			 */
+			allocated_up = tunnel->allocated_up;
+			allocated_down = tunnel->allocated_down;
+		} else {
+			/* Leave headroom for new isochronous USB3 transfers. */
+			allocated_up = max(allocated_up, 900);
+			allocated_down = max(allocated_down, 900);
+		}
+	}
 
 	/*
 	 * PCIe tunneling, if enabled, affects the USB3 bandwidth so
 	 * take that into account here.
 	 */
-	*consumed_up = tunnel->allocated_up *
+	*consumed_up = allocated_up *
 		(TB_USB3_WEIGHT + pcie_weight) / TB_USB3_WEIGHT;
-	*consumed_down = tunnel->allocated_down *
+	*consumed_down = allocated_down *
 		(TB_USB3_WEIGHT + pcie_weight) / TB_USB3_WEIGHT;
 
 	if (tb_port_get_link_generation(port) >= 4) {

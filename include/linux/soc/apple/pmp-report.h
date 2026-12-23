@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+#ifndef _LINUX_SOC_APPLE_PMP_REPORT_H_
+#define _LINUX_SOC_APPLE_PMP_REPORT_H_
+
+#include <linux/errno.h>
+#include <linux/types.h>
+
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT)
+/* A request in the PMP report outside genpd, locked against its entries, acknowledged */
+int apple_pmp_report_set(unsigned int id, bool enable);
+/* GPU busy edges for the CPU memory floor (aurora's drm/asahi calls them; ours does not yet) */
+void apple_pmp_floor_gpu_activity(bool busy);
+void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns,
+				unsigned int pct);
+#else
+static inline int apple_pmp_report_set(unsigned int id, bool enable)
+{
+	return -ENODEV;
+}
+
+static inline void apple_pmp_floor_gpu_activity(bool busy)
+{
+}
+
+static inline void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns,
+					       unsigned int pct)
+{
+}
+#endif
+
+#endif

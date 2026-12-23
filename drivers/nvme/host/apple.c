@@ -29,6 +29,7 @@
 #include <linux/pm_domain.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sart.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/reset.h>
 #include <linux/time64.h>
 
@@ -235,6 +236,124 @@ struct apple_nvme {
 unsigned int flush_interval = 1000;
 module_param(flush_interval, uint, 0644);
 MODULE_PARM_DESC(flush_interval, "Grace period in msecs between flushes");
+
+/*
+ * Bench (Tanabota notes/sleep/51): macOS shuts the t6020 controller down for sleep but
+ * leaves ANS2 and the storage PCIe words on for the sleep engine (at its commit: ans2
+ * 0x1f0003ff, apcie_st 0xff, apcie_st_sys 0x1f0003ff). Without this, genpd turns them
+ * off in the noirq phase once the controller has suspended.
+ */
+static bool sleep_keep_ps;
+module_param(sleep_keep_ps, bool, 0444);
+MODULE_PARM_DESC(sleep_keep_ps,
+		 "Bench: leave the controller's power domains on across system sleep, as macOS");
+
+/* Bench: macOS gives ANS AP/IOP 0x201 for sleep (Tanabota census), not the RTKit shutdown. */
+static bool sleep_idle;
+module_param(sleep_idle, bool, 0444);
+
+/*
+ * Bench (note 77 §14.18): the reset work frees RTKit's buffers (apple_rtkit_reinit -> the SART's remove) while
+ * ANS2's reset is asserted; after an S3 wake that SART access raises an SError. 1: reinit first, then the reset.
+ */
+static bool bench_reinit_first;
+module_param(bench_reinit_first, bool, 0444);
+
+/*
+ * Bench (note 82 §4.2, from Ante042's t6000 S2R): with sleep_idle, keep the RTKit buffers across the sleep
+ * (detach_keep after the idle, reinit_keep at the reset work, before the reset as bench_reinit_first does): a
+ * firmware resuming from its idle context still points at them, and the full reinit frees them (SART remove).
+ */
+static bool bench_reinit_keep;
+module_param(bench_reinit_keep, bool, 0444);
+
+/* Hybrid bit 8 asks for it too (native5) */
+static bool reinit_keep_on(void)
+{
+	return bench_reinit_keep || (apple_sleep_bench_hybrid() & APPLE_SLEEP_HYBRID_ANS_KEEP);
+}
+static bool ans_idle_kept;
+
+/*
+ * Bench (note 77 §14.20): the ADT's /arm-io/ans tunables. iBoot applies them at boot and an S3 power loss
+ * takes them. At the wake macOS writes afc-aiu-ans-dual-tunables right after ANS2's power-on, and
+ * storage-lane-common-tunables before the SART and RUN (pd1110). The values are t6020 j416s's, at the ADT's
+ * reg 4 and 5. Bits: 1 reads and prints them, 2 applies the AIU ones, 4 the lane one (where a word differs).
+ */
+static int bench_ans_tunables;
+module_param(bench_ans_tunables, int, 0444);
+
+/*
+ * Bench (review 8 §3): ANS's -62 after the wake is the AP_PWR_STATE ON wait (1 s), and macOS sends AP ON 97 s
+ * after its HELLO. t6020: the RTKit handshake timeout of the reset work's boot, in ms (0: RTKit's 1 s).
+ */
+static unsigned int bench_ans_handshake_ms;
+module_param(bench_ans_handshake_ms, uint, 0444);
+
+struct apple_ans_tunable {
+	u32 off, mask, val;
+};
+
+static const struct apple_ans_tunable apple_ans_aiu_tunables[] = {
+	{ 0x000, 0x00000003, 0x00000001 }, { 0x00c, 0x000fffff, 0x0000000d },
+	{ 0x010, 0x000fffff, 0x0000000c }, { 0x014, 0x00000fff, 0x00000001 },
+	{ 0x018, 0x00000fff, 0x00000001 }, { 0x01c, 0x00000fff, 0x00000003 },
+	{ 0x020, 0x00000fff, 0x00000003 }, { 0x024, 0x00000fff, 0x00000003 },
+	{ 0x028, 0x00000fff, 0x00000003 }, { 0x02c, 0x00000fff, 0x00000003 },
+	{ 0x030, 0x00000fff, 0x00000003 }, { 0x034, 0x00000fff, 0x00000003 },
+	{ 0x108, 0x00000003, 0x00000001 }, { 0x10c, 0x000fffff, 0x0000000d },
+	{ 0x110, 0x000fffff, 0x0000000c }, { 0x114, 0x00000fff, 0x00000001 },
+	{ 0x118, 0x00000fff, 0x00000001 }, { 0x11c, 0x00000fff, 0x00000003 },
+	{ 0x120, 0x00000fff, 0x00000003 }, { 0x124, 0x00000fff, 0x00000003 },
+	{ 0x128, 0x00000fff, 0x00000003 }, { 0x12c, 0x00000fff, 0x00000003 },
+	{ 0x130, 0x00000fff, 0x00000003 }, { 0x134, 0x00000fff, 0x00000003 },
+	{ 0x400, 0xc00103ff, 0xc0010010 }, { 0xa00, 0x01ffffff, 0x01ffffff },
+};
+
+static const struct apple_ans_tunable apple_ans_lane_tunables[] = {
+	{ 0x4104, 0x00001000, 0x00000000 },
+};
+
+static void apple_nvme_bench_tunables_one(struct apple_nvme *anv, const char *name, phys_addr_t pa,
+					  size_t size, const struct apple_ans_tunable *t, int n, bool apply)
+{
+	void __iomem *base = ioremap_np(pa, size);
+	int i, off = 0, wrong = 0;
+
+	if (!base) {
+		dev_err(anv->dev, "bench: ANS %s tunables: no mapping of %pa\n", name, &pa);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		u32 v = readl(base + t[i].off);
+
+		if ((v & t[i].mask) == t[i].val)
+			continue;
+		off++;
+		dev_info(anv->dev, "bench: ANS %s +%#x = %#x, the ADT wants %#x under %#x\n", name,
+			 t[i].off, v, t[i].val, t[i].mask);
+		if (!apply)
+			continue;
+		writel((v & ~t[i].mask) | t[i].val, base + t[i].off);
+		if ((readl(base + t[i].off) & t[i].mask) != t[i].val)
+			wrong++;
+	}
+	dev_info(anv->dev, "bench: ANS %s tunables: %d of %d off the ADT%s, %d read back wrong\n", name, off, n,
+		 apply && off ? ", written" : "", wrong);
+	iounmap(base);
+}
+
+/* After ANS2's reset is released, before RUN. */
+static void apple_nvme_bench_tunables(struct apple_nvme *anv)
+{
+	if (!bench_ans_tunables || !of_device_is_compatible(anv->dev->of_node, "apple,t6020-nvme-ans2"))
+		return;
+	apple_nvme_bench_tunables_one(anv, "aiu", 0x349000000, 0x18000, apple_ans_aiu_tunables,
+				      ARRAY_SIZE(apple_ans_aiu_tunables), bench_ans_tunables & 2);
+	apple_nvme_bench_tunables_one(anv, "lane", 0x34bb90000, 0xc000, apple_ans_lane_tunables,
+				      ARRAY_SIZE(apple_ans_lane_tunables), bench_ans_tunables & 4);
+}
+MODULE_PARM_DESC(sleep_idle, "Bench: idle the ANS firmware (0x201) instead of shutting it down at suspend");
 
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
@@ -1080,6 +1199,7 @@ static void apple_nvme_init_queue(struct apple_nvme_queue *q)
 static void apple_nvme_reset_work(struct work_struct *work)
 {
 	unsigned int nr_io_queues = 1;
+	bool kept_boot = false;
 	int ret;
 	u32 boot_status, aqa;
 	struct apple_nvme *anv =
@@ -1113,6 +1233,7 @@ static void apple_nvme_reset_work(struct work_struct *work)
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
 
+cold:
 	/*
 	 * Only do the soft-reset if the CPU is not running, which means either we
 	 * or the previous stage shut it down cleanly.
@@ -1120,28 +1241,61 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
 		APPLE_ANS_COPROC_CPU_CONTROL_RUN)) {
 
+		bool kept = reinit_keep_on() && ans_idle_kept;
+
+		ans_idle_kept = false;
+		kept_boot = kept;
+		if (kept) {
+			ret = apple_rtkit_reinit_keep(anv->rtk);
+			dev_info(anv->dev, "bench: RTKit buffers kept across the sleep (reinit_keep): %d\n", ret);
+			if (ret)
+				goto out;
+		} else if (bench_reinit_first) {
+			dev_info(anv->dev, "bench: RTKit reinit before the reset\n");
+			ret = apple_rtkit_reinit(anv->rtk);
+			if (ret)
+				goto out;
+		}
+
 		ret = reset_control_assert(anv->reset);
 		if (ret)
 			goto out;
 
-		ret = apple_rtkit_reinit(anv->rtk);
-		if (ret)
-			goto out;
+		if (!bench_reinit_first && !kept) {
+			ret = apple_rtkit_reinit(anv->rtk);
+			if (ret)
+				goto out;
+		}
 
 		ret = reset_control_deassert(anv->reset);
 		if (ret)
 			goto out;
 
+		apple_nvme_bench_tunables(anv);
+
 		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
 		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 
-		ret = apple_rtkit_boot(anv->rtk);
+		if (bench_ans_handshake_ms &&
+		    of_device_is_compatible(anv->dev->of_node, "apple,t6020-nvme-ans2")) {
+			dev_info(anv->dev, "bench: RTKit handshake timeout %u ms for this boot\n",
+				 bench_ans_handshake_ms);
+			apple_rtkit_set_handshake_timeout(anv->rtk, bench_ans_handshake_ms);
+			ret = apple_rtkit_boot(anv->rtk);
+			apple_rtkit_set_handshake_timeout(anv->rtk, 0);
+		} else {
+			ret = apple_rtkit_boot(anv->rtk);
+		}
 	} else {
 		ret = apple_rtkit_wake(anv->rtk);
 	}
 
+	if (!ret && kept_boot && apple_rtkit_keep_refused(anv->rtk))
+		ret = -EBUSY;
 	if (ret) {
 		dev_err(anv->dev, "ANS did not boot");
+		if (kept_boot)
+			goto cold_again;
 		goto out;
 	}
 
@@ -1149,8 +1303,12 @@ static void apple_nvme_reset_work(struct work_struct *work)
 				 boot_status,
 				 boot_status == APPLE_ANS_BOOT_STATUS_OK,
 				 USEC_PER_MSEC, APPLE_ANS_BOOT_TIMEOUT);
+	if (!ret && kept_boot && apple_rtkit_keep_refused(anv->rtk))
+		ret = -EBUSY;
 	if (ret) {
 		dev_err(anv->dev, "ANS did not initialize");
+		if (kept_boot)
+			goto cold_again;
 		goto out;
 	}
 
@@ -1278,10 +1436,28 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	dev_dbg(anv->dev, "ANS boot and NVMe init completed.");
 	return;
 
+	/*
+	 * Booted with its buffers kept but refused (a changed buffer request, or no boot): once, the
+	 * cold path: RTKit shut down, CPU stopped, the buffers freed by the reinit, reset, boot (review round 5).
+	 */
+cold_again:
+	dev_warn(anv->dev, "ANS not back with its buffers kept (%d): a cold reinit once\n", ret);
+	kept_boot = false;
+	/* As at the top: RTKit shut down cleanly for the reset, if the boot got that far */
+	if (apple_rtkit_is_running(anv->rtk)) {
+		int err = apple_rtkit_shutdown(anv->rtk);
+
+		if (err)
+			dev_warn(anv->dev, "RTKit shutdown before the cold reinit: %d\n", err);
+	}
+	writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+	goto cold;
+
 out_remove_sq:
 	apple_nvme_remove_sq(anv);
 out_remove_cq:
 	apple_nvme_remove_cq(anv);
+
 out:
 	dev_warn(anv->ctrl.device, "Reset failure status: %d\n", ret);
 	nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_DELETING);
@@ -1761,6 +1937,27 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 	}
 }
 
+/*
+ * genpd switches a domain off in the noirq phase once every device attached to
+ * it has suspended, whatever runtime PM says. Put the devices that hold the
+ * controller's domains on the awake path so that genpd leaves those domains
+ * powered until resume (aurora, for native5's sleep_keep_ps).
+ */
+static void apple_nvme_keep_link_powered(struct apple_nvme *anv)
+{
+	int i;
+
+	/* A single domain is attached to the controller device itself. */
+	if (anv->pd_count <= 1) {
+		device_set_awake_path(anv->dev);
+		return;
+	}
+
+	for (i = 0; i < anv->pd_count; i++)
+		if (!IS_ERR_OR_NULL(anv->pd_dev[i]))
+			device_set_awake_path(anv->pd_dev[i]);
+}
+
 static int apple_nvme_resume(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
@@ -1776,10 +1973,24 @@ static int apple_nvme_suspend(struct device *dev)
 	apple_nvme_disable(anv, true);
 
 	if (apple_rtkit_is_running(anv->rtk)) {
-		ret = apple_rtkit_shutdown(anv->rtk);
+		if (sleep_idle) {
+			ret = apple_rtkit_idle(anv->rtk);
+			if (!ret && reinit_keep_on()) {
+				apple_rtkit_detach_keep(anv->rtk);
+				ans_idle_kept = true;
+			}
+			dev_info(dev, "bench: ANS idled (0x201): %d%s\n", ret,
+				 ans_idle_kept ? ", buffers kept" : "");
+		} else {
+			ret = apple_rtkit_shutdown(anv->rtk);
+		}
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
+
+	/* Shut down, its CPU stopped, its domains left on: macOS's state at the commit. */
+	if (sleep_keep_ps)
+		apple_nvme_keep_link_powered(anv);
 
 	return ret;
 }

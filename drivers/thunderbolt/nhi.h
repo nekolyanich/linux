@@ -79,10 +79,14 @@ struct tb_nhi_ring_layout {
  * @ring_configure: NHI specific hook to program the ring options registers
  *		    and enable the ring with the given flags. If not set
  *		    the standard USB4 NHI registers are used.
+ * @dp_in_enable: NHI specific hook called once a DP tunnel from a host router
+ *		  DP IN adapter is enabled, or before it is disabled
  * @is_present: Whether the device is currently present on the parent bus
  * @init_interrupts: NHI specific interrupt initialization hook
  * @reset_interface: Resets the host interface
  */
+struct tb_port;
+
 struct tb_nhi_ops {
 	int (*init)(struct tb_nhi *nhi);
 	int (*suspend_noirq)(struct tb_nhi *nhi, bool wakeup);
@@ -97,6 +101,7 @@ struct tb_nhi_ops {
 	void (*ring_interrupt_active)(struct tb_ring *ring, bool active);
 	void (*ring_interrupt_mask)(struct tb_ring *ring, bool mask);
 	void (*ring_configure)(struct tb_ring *ring, u32 flags, u32 e2e_flags);
+	int (*dp_in_enable)(struct tb_nhi *nhi, struct tb_port *in, bool enable);
 	bool (*is_present)(struct tb_nhi *nhi);
 	int (*init_interrupts)(struct tb_nhi *nhi);
 	void (*reset_interface)(struct tb_nhi *nhi);
@@ -170,6 +175,19 @@ struct tb_nhi_ops {
 #define QUIRK_RESET_DMA_ON_TEARDOWN			BIT(2)
 #define QUIRK_NO_DMA_PORT				BIT(3)
 #define QUIRK_NO_USB3_BW_ALLOC				BIT(4)
+/*
+ * The host router stays powered and its links trained through system sleep
+ * (Apple ACIO in suspend-to-idle): nothing would complete a router's sleep
+ * request, and a device router told to sleep drops its link some tens of
+ * seconds later. Leave the routers awake.
+ */
+#define QUIRK_NO_SYSTEM_SLEEP				BIT(5)
+/*
+ * With the routers kept awake the links stay trained through system sleep,
+ * and so do the tunnels: leave them alone instead of tearing them down for
+ * sleep and setting them up again on resume.
+ */
+#define QUIRK_KEEP_TUNNELS				BIT(6)
 
 /*
  * Minimal number of vectors when we use MSI-X. Two for control channel

@@ -24,7 +24,10 @@ use kernel::{
         Device,
         DmaMask, //
     },
-    error::from_err_ptr,
+    error::{
+        from_err_ptr,
+        to_result, //
+    },
     io::{
         io_project,
         Io,
@@ -53,8 +56,19 @@ use kernel::{
         aref::ARef,
         Arc,
         ArcBorrow,
+        atomic::{
+            Acquire,
+            Atomic,
+            Relaxed,
+            Release, //
+        },
         CondVar,
+        CondVarTimeoutResult,
         Mutex, //
+    },
+    time::{
+        msecs_to_jiffies,
+        Jiffies, //
     },
     types::ForeignOwnable,
     workqueue::{
@@ -81,12 +95,14 @@ const AFK_OPC_INIT_UNK: u64 = 0x8c;
 const AFK_OPC_SEND: u64 = 0xa2;
 const AFK_OPC_START_ACK: u64 = 0x86;
 const AFK_OPC_SHUTDOWN_ACK: u64 = 0xc1;
+const AFK_OPC_SLEEP_ACK: u64 = 0x87;
 const AFK_OPC_RECV: u64 = 0x85;
 const AFK_MSG_GET_BUF_ACK: u64 = 0xa1 << 48;
 const AFK_MSG_INIT: u64 = AFK_OPC_INIT << 48;
 const AFK_MSG_INIT_ACK: u64 = 0xa0 << 48;
 const AFK_MSG_START: u64 = 0xa3 << 48;
 const AFK_MSG_SHUTDOWN: u64 = 0xc0 << 48;
+const AFK_MSG_SLEEP: u64 = 0xa4 << 48;
 const AFK_RB_BLOCK_STEP: usize = 0x40;
 const EPIC_TYPE_NOTIFY: u32 = 0;
 const EPIC_CATEGORY_REPORT: u8 = 0x00;
@@ -100,8 +116,54 @@ const EPIC_SUBTYPE_STRING: u16 = 0x8a;
 const QE_MAGIC1: u32 = from_fourcc(b" POI");
 const QE_MAGIC2: u32 = from_fourcc(b" POA");
 
+// System sleep (aurora's AOP sleep, by function, and native5's t6020 bench pieces; Tanabota
+// m2pro-73-port.md, batch 9). Off unless a sleep reaches the firmware or apple_sleep.aop_sleep.
+/// macOS 13's t6020 order of its AFK SLEEPs (Tanabota pd632): 0x26 first, 0x23 and 0x24 not at
+/// all. Only the bench's AOPORDER group (apple_sleep.groups bit 62) uses it.
+const AOP_SLEEP_ORDER_MACOS_T6020: &[u8] = &[0x26, 0x21, 0x20, 0x22, 0x2b, 0x25, 0x2c, 0x29, 0x2a, 0x28, 0x2d, 0x27];
+/// The EPIC notices macOS 13 puts on these t6020 endpoints between its first AFK SLEEP (0x26) and
+/// the others (pd632, 1 of 1): ring magic "AOP ", the channel here, type 0 (notify), EPIC v2
+/// header with category 0x10 and subtype 4, and 12 bytes of zeros. Only the bench's AOPSEND
+/// group (bit 63) sends them.
+const AOP_SLEEP_NOTICES_MACOS_T6020: &[(u8, u32)] = &[
+    (0x21, 0x1000_0007),
+    (0x22, 0x1000_0008),
+    (0x25, 0),
+    (0x29, 0x1000_0010),
+    (0x2a, 0x1000_0005),
+    (0x2b, 0x1000_000d),
+    (0x2c, 0x1000_000c),
+    (0x2d, 0x1000_0009),
+];
+const AOP_SLEEP_NOTICE_SUBTYPE: u16 = 4;
+/// The channel the t6020 firmware announces "wakehint" on (pd633).
+const AOP_WAKEHINT_CHANNEL_T6020: u32 = 0x1000_0001;
+const AOP_SLEEP_NOTICE_LEN: usize = 12;
+/// Bound on the answer to each stop or start around a system sleep.
+const AFK_SLEEP_TIMEOUT_MS: u32 = 1000;
+/// Bound on an EPIC call's reply (aurora's): a lost reply fails the call instead of wedging
+/// its task, which would then refuse every later system sleep's freeze.
+const EPIC_CALL_TIMEOUT_MS: u32 = 5000;
+
+/// Index into the AFK endpoint tables for RTKit endpoint `ep`, if it is one of this driver's.
+fn afk_endpoint_index(ep: u8) -> Option<usize> {
+    ep.checked_sub(AFK_ENDPOINT_START)
+        .map(usize::from)
+        .filter(|&i| i < AFK_ENDPOINT_COUNT as usize)
+}
+
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
+}
+
+/// Reads the little-endian `u16` at `off`; `b` must hold it.
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+/// Reads the little-endian `u32` at `off`; `b` must hold it.
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
 #[inline(always)]
@@ -139,16 +201,36 @@ struct EPICHeader {
     inline_len: u32,
 }
 
-#[repr(C, packed)]
-struct EPICServiceAnnounce {
-    name: [u8; 20],
-    _unk0: u32,
-    retcode: u32,
-    _unk1: u32,
-    channel: u32,
-    _unk2: u32,
-    _unk3: u32,
+/// The EPIC header fields that message dispatch needs.
+struct EPICHeaderFields {
+    category: u8,
+    subtype: u16,
+    tag: u16,
 }
+
+impl EPICHeaderFields {
+    /// Splits `msg` into its decoded header and its payload, or returns `None`
+    /// when `msg` is too short to hold a header.
+    fn decode(msg: &[u8]) -> Option<(EPICHeaderFields, &[u8])> {
+        if msg.len() < mem::size_of::<EPICHeader>() {
+            return None;
+        }
+        let (hdr, data) = msg.split_at(mem::size_of::<EPICHeader>());
+        let fields = EPICHeaderFields {
+            category: hdr[mem::offset_of!(EPICHeader, category)],
+            subtype: le_u16(hdr, mem::offset_of!(EPICHeader, subtype)),
+            tag: le_u16(hdr, mem::offset_of!(EPICHeader, tag)),
+        };
+        Some((fields, data))
+    }
+}
+
+/// A service announcement (report subtype [`EPIC_SUBTYPE_STD_SERVICE`]):
+/// a NUL-padded 32-byte service name followed by the channel the service
+/// answers on. Its trailing 8 bytes are not used here.
+const EPIC_ANNOUNCE_NAME_LEN: usize = 32;
+const EPIC_ANNOUNCE_CHANNEL_OFFSET: usize = 32;
+const EPIC_ANNOUNCE_LEN: usize = 44;
 
 #[pin_data]
 struct FutureValue<T> {
@@ -178,6 +260,19 @@ impl<T: Unpin> FutureValue<T> {
         }
         ret_guard.take().unwrap()
     }
+    /// Waits at most `timeout_ms` for the value, uninterruptibly: `None` if it did not arrive.
+    fn wait_timeout(&self, timeout_ms: u32) -> Option<T> {
+        let mut left: Jiffies = msecs_to_jiffies(timeout_ms);
+        let mut ret_guard = self.val.lock();
+        while ret_guard.is_none() {
+            match self.completion.wait_timeout(&mut ret_guard, left) {
+                CondVarTimeoutResult::Timeout => break,
+                CondVarTimeoutResult::Woken { jiffies }
+                | CondVarTimeoutResult::Signal { jiffies } => left = jiffies,
+            }
+        }
+        ret_guard.take()
+    }
     fn reset(&self) {
         *self.val.lock() = None;
     }
@@ -202,6 +297,11 @@ struct AFKEndpoint {
     seq: u16,
     calls: [Option<Arc<FutureValue<CallResult>>>; AOP_MAX_CALLS],
     call_returns: [Option<KVec<u8>>; AOP_MAX_CALLS],
+    /// A call whose caller gave up waiting (aurora's abandon_call): its tag stays reserved, so
+    /// a later call doesn't get it and its late reply, until that reply arrives.
+    abandoned: [bool; AOP_MAX_CALLS],
+    /// The next send uses the ring magic "AOP " (macOS's sleep notices) instead of "IOP ".
+    tx_magic_aop: bool,
 }
 
 unsafe impl Send for AFKEndpoint {}
@@ -216,6 +316,8 @@ impl AFKEndpoint {
             seq: 0,
             calls: [const { None }; AOP_MAX_CALLS],
             call_returns: [const { None }; AOP_MAX_CALLS],
+            abandoned: [false; AOP_MAX_CALLS],
+            tx_magic_aop: false,
         }
     }
 
@@ -242,7 +344,8 @@ impl AFKEndpoint {
                 self.recv_get_buf(client.dev.clone(), rtkit, msg)?;
             }
             AFK_OPC_INIT_UNK => {} // no-op
-            AFK_OPC_START_ACK => {}
+            // Only a sleep waits for these; anything else leaves the value unread.
+            AFK_OPC_START_ACK | AFK_OPC_SLEEP_ACK => client.sleep_answered(self.index),
             AFK_OPC_INIT_RX => {
                 if self.rxbuf.is_some() {
                     dev_err!(
@@ -287,53 +390,89 @@ impl AFKEndpoint {
         Ok(())
     }
 
+    /// Decodes an InitRX/InitTX message: a ring of `size` bytes at `offset`
+    /// in the shared buffer, laid out as three header blocks (buffer size,
+    /// read pointer, write pointer) followed by `buf_size` bytes of entries.
     fn parse_ring_buf(&self, msg: u64) -> Result<AFKRingBuffer> {
         let msg = msg as usize;
         let size = ((msg >> 16) & 0xFFFF) * AFK_RB_BLOCK_STEP;
         let offset = ((msg >> 32) & 0xFFFF) * AFK_RB_BLOCK_STEP;
+        let iomem_size = self.iomem.as_ref().ok_or(ENXIO)?.size();
         let buf_size = self.iomem_read32(offset)? as usize;
-        let block_size = (size - buf_size) / 3;
+        let block_size = size.checked_sub(buf_size).ok_or(EIO)? / 3;
+        let end = offset.checked_add(size).ok_or(EIO)?;
+        if end > iomem_size || buf_size == 0 || block_size == 0 || !block_size.is_power_of_two() {
+            return Err(EIO);
+        }
         Ok(AFKRingBuffer {
             offset,
             block_size,
             buf_size,
         })
     }
+
+    /// Returns a pointer to `len` bytes at `off` in the shared buffer after
+    /// checking that they lie inside it.
+    fn iomem_ptr(&self, off: usize, len: usize) -> Result<*mut u8> {
+        let iomem = self.iomem.as_ref().ok_or(ENXIO)?;
+        let end = off.checked_add(len).ok_or(EIO)?;
+        if end > iomem.size() {
+            return Err(EIO);
+        }
+        // SAFETY: `off + len` does not exceed the size of the allocation, so
+        // the offset pointer stays inside it.
+        Ok(unsafe { iomem.as_mut_ptr().cast::<u8>().add(off) })
+    }
+
+    /// Writes one of the ring's pointer words. The firmware polls the word
+    /// concurrently, so the write is volatile.
     fn iomem_write32(&mut self, off: usize, data: u32) -> Result<()> {
-        let size = core::mem::size_of::<u32>();
-        let data = data.to_le_bytes();
-        let iomem = &self.iomem.as_mut().ok_or(ENXIO)?;
-        let buf = unsafe { &mut iomem.as_mut()[off..off + size] };
-        buf.copy_from_slice(&data);
+        if off % mem::align_of::<u32>() != 0 {
+            return Err(EIO);
+        }
+        let ptr = self.iomem_ptr(off, mem::size_of::<u32>())?;
+        // SAFETY: `ptr` is valid for four bytes and aligned for a `u32`. A
+        // volatile write is the kernel's WRITE_ONCE() for a word the device
+        // reads at any time.
+        unsafe { ptr.cast::<u32>().write_volatile(data.to_le()) };
         Ok(())
     }
 
+    /// Reads one of the ring's pointer words. The firmware updates the word
+    /// concurrently, so the read is volatile.
     fn iomem_read32(&self, off: usize) -> Result<u32> {
-        let size = core::mem::size_of::<u32>();
-        let iomem = &self.iomem.as_ref().ok_or(ENXIO)?;
-        let buf = unsafe { &iomem.as_ref()[off..off + size] };
-        Ok(u32::from_le_bytes(buf.try_into().unwrap()))
+        if off % mem::align_of::<u32>() != 0 {
+            return Err(EIO);
+        }
+        let ptr = self.iomem_ptr(off, mem::size_of::<u32>())?;
+        // SAFETY: `ptr` is valid for four bytes and aligned for a `u32`. A
+        // volatile read is the kernel's READ_ONCE() for a word the device
+        // writes at any time.
+        Ok(u32::from_le(unsafe { ptr.cast::<u32>().read_volatile() }))
     }
 
+    /// Copies a ring entry out of the shared buffer. Callers only read
+    /// entries between the read and the write pointer, which the firmware
+    /// has finished writing and does not touch again until the read pointer
+    /// passes them.
     fn memcpy_from_iomem(&self, off: usize, target: &mut [u8]) -> Result<()> {
-        let iomem = &self.iomem.as_ref().ok_or(ENXIO)?;
-        // SAFETY:
-        // as_slice() checks that off and target.len() are whithin iomem's limits.
-        unsafe {
-            let src = &iomem.as_ref()[off..off + target.len()];
-            target.copy_from_slice(src);
-        }
+        let src = self.iomem_ptr(off, target.len())?;
+        // SAFETY: `src` is valid for `target.len()` bytes, `target` is a
+        // distinct allocation, and by the ring protocol (see above) the device
+        // does not write the entry while it is copied.
+        unsafe { ptr::copy_nonoverlapping(src, target.as_mut_ptr(), target.len()) };
         Ok(())
     }
 
+    /// Copies a ring entry into the shared buffer. Callers only write between
+    /// the write and the read pointer, which the firmware does not read until
+    /// the write pointer is advanced past the entry.
     fn memcpy_to_iomem(&mut self, off: usize, src: &[u8]) -> Result<()> {
-        let iomem = &self.iomem.as_mut().ok_or(ENXIO)?;
-        // SAFETY:
-        // as_slice_mut() checks that off and src.len() are whithin iomem's limits.
-        unsafe {
-            let target = &mut iomem.as_mut()[off..off + src.len()];
-            target.copy_from_slice(src);
-        }
+        let dst = self.iomem_ptr(off, src.len())?;
+        // SAFETY: `dst` is valid for `src.len()` bytes, `src` is a distinct
+        // allocation, and by the ring protocol (see above) the device does
+        // not access the entry while it is written.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
         Ok(())
     }
 
@@ -352,11 +491,19 @@ impl AFKEndpoint {
             );
             return Err(EIO);
         }
-        // SAFETY: TODO
+        // SAFETY: This runs from the RTKit receive worker. The RTKit handle
+        // is dropped by `AopData::remove()`, which runs from unbind or from a
+        // failed probe while the device is still bound, and no callback runs
+        // once that drop has returned. So the device is bound for as long as
+        // this callback runs.
         let bound_dev = unsafe { dev.as_bound() };
         let iomem = Coherent::<u8>::zeroed_slice(bound_dev, size, GFP_KERNEL)?;
-        rtkit.send_message(self.index, AFK_MSG_GET_BUF_ACK | iomem.dma_address())?;
+        let iova = iomem.dma_address();
+        // Own the buffer before its address leaves the host: should the
+        // doorbell fail after the firmware has seen the message, the buffer
+        // must not go back to the allocator while the firmware uses it.
         self.iomem = Some(iomem);
+        rtkit.send_message(self.index, AFK_MSG_GET_BUF_ACK | iova)?;
         Ok(())
     }
 
@@ -392,7 +539,8 @@ impl AFKEndpoint {
                 );
                 return Err(EIO);
             }
-            if qeh.size as usize > (buf_size - rptr - QEH_SIZE) {
+            let room = buf_size.checked_sub(rptr + QEH_SIZE).ok_or(EIO)?;
+            if qeh.size as usize > room {
                 rptr = 0;
                 self.memcpy_from_iomem(base + rptr, &mut qeh_bytes)?;
                 qeh = unsafe { &*(qeh_bytes.as_ptr() as *const QEHeader) };
@@ -410,9 +558,16 @@ impl AFKEndpoint {
             }
             msg_buf.resize(qeh.size as usize, 0, GFP_KERNEL)?;
             self.memcpy_from_iomem(base + rptr + QEH_SIZE, &mut msg_buf)?;
-            let (hdr_bytes, msg) = msg_buf.split_at(mem::size_of::<EPICHeader>());
-            let header = unsafe { &*(hdr_bytes.as_ptr() as *const EPICHeader) };
-            self.handle_ipc(client, qeh, header, msg)?;
+            let Some((header, msg)) = EPICHeaderFields::decode(&msg_buf) else {
+                dev_err!(
+                    client.dev,
+                    "Short EPIC message ({} bytes) on ep {}",
+                    msg_buf.len(),
+                    self.index
+                );
+                return Err(EIO);
+            };
+            self.handle_ipc(client, qeh, &header, msg)?;
             rptr = align_up(rptr + QEH_SIZE + qeh.size as usize, block_size) % buf_size;
             mem_sync();
             self.iomem_write32(buf_offset + block_size, rptr as u32)?;
@@ -425,24 +580,25 @@ impl AFKEndpoint {
         &mut self,
         client: ArcBorrow<'_, AopData>,
         qhdr: &QEHeader,
-        ehdr: &EPICHeader,
+        ehdr: &EPICHeaderFields,
         data: &[u8],
     ) -> Result<()> {
         let subtype = ehdr.subtype;
         if ehdr.category == EPIC_CATEGORY_REPORT {
             if subtype == EPIC_SUBTYPE_STD_SERVICE {
-                let announce = unsafe { &*(data.as_ptr() as *const EPICServiceAnnounce) };
-                let chan = announce.channel;
-                let name_len = announce
-                    .name
-                    .iter()
-                    .position(|x| *x == 0)
-                    .unwrap_or(announce.name.len());
-                return Into::<Arc<_>>::into(client).register_service(
-                    self,
-                    chan,
-                    &announce.name[..name_len],
-                );
+                if data.len() < EPIC_ANNOUNCE_LEN {
+                    dev_err!(
+                        client.dev,
+                        "Short service announcement ({} bytes) on endpoint {}",
+                        data.len(),
+                        self.index
+                    );
+                    return Err(EIO);
+                }
+                let name = &data[..EPIC_ANNOUNCE_NAME_LEN];
+                let name = &name[..name.iter().position(|x| *x == 0).unwrap_or(name.len())];
+                let chan = le_u32(data, EPIC_ANNOUNCE_CHANNEL_OFFSET);
+                return Into::<Arc<_>>::into(client).register_service(self, chan, name);
             } else if subtype == EPIC_SUBTYPE_FAKEHID_REPORT {
                 return client.process_fakehid_report(self, qhdr.channel, data);
             } else {
@@ -467,9 +623,16 @@ impl AFKEndpoint {
                     );
                     return Err(EIO);
                 }
-                let retcode = u32::from_ne_bytes(data[..4].try_into().unwrap());
+                let retcode = le_u32(data, 0);
                 let tag = ehdr.tag as usize;
-                if tag == 0 || tag - 1 > self.calls.len() || self.calls[tag - 1].is_none() {
+                if tag != 0 && tag <= self.calls.len() && self.abandoned[tag - 1] {
+                    // The late reply of a call its caller gave up on: the tag is free again.
+                    self.abandoned[tag - 1] = false;
+                    self.call_returns[tag - 1] = None;
+                    dev_dbg!(client.dev, "Late reply to an abandoned call, tag {}", tag);
+                    return Ok(());
+                }
+                if tag == 0 || tag - 1 >= self.calls.len() || self.calls[tag - 1].is_none() {
                     dev_err!(
                         client.dev,
                         "Got a retcode with invalid tag {:?} on endpoint {}",
@@ -542,7 +705,7 @@ impl AFKEndpoint {
         }
         let payload_len = header.len() + data.len();
         let qeh = QEHeader {
-            magic: QE_MAGIC1,
+            magic: if self.tx_magic_aop { QE_MAGIC2 } else { QE_MAGIC1 },
             size: payload_len as u32,
             channel,
             ty,
@@ -554,7 +717,7 @@ impl AFKEndpoint {
             )
         };
         self.memcpy_to_iomem(base + wptr, qeh_bytes)?;
-        if payload_len > buf_size - wptr - QEH_SIZE {
+        if payload_len > buf_size.checked_sub(wptr + QEH_SIZE).ok_or(EIO)? {
             wptr = 0;
             self.memcpy_to_iomem(base + wptr, qeh_bytes)?;
         }
@@ -576,7 +739,7 @@ impl AFKEndpoint {
     ) -> Result<Arc<FutureValue<CallResult>>> {
         let mut tag = 0;
         for i in 0..self.calls.len() {
-            if self.calls[i].is_none() {
+            if self.calls[i].is_none() && !self.abandoned[i] {
                 tag = i + 1;
                 break;
             }
@@ -620,6 +783,21 @@ impl AFKEndpoint {
     }
 }
 
+impl AFKEndpoint {
+    /// The caller of `call` stops waiting: its slot is freed, its tag held until the reply.
+    fn abandon_call(&mut self, call: &Arc<FutureValue<CallResult>>) {
+        for i in 0..self.calls.len() {
+            if let Some(pending) = &self.calls[i] {
+                if Arc::ptr_eq(pending, call) {
+                    self.calls[i] = None;
+                    self.abandoned[i] = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 struct ListenerEntry {
     svc: EPICService,
     listener: Arc<dyn FakehidListener>,
@@ -636,6 +814,17 @@ struct AopData {
     endpoints: [Mutex<AFKEndpoint>; AFK_ENDPOINT_COUNT as usize],
     #[pin]
     ep_shutdown: FutureValue<()>,
+    /// A sleep's AFK SLEEP or START answer, per endpoint
+    #[pin]
+    ep_sleep: [FutureValue<()>; AFK_ENDPOINT_COUNT as usize],
+    /// Between a sleep's entry and its undo: new calls are refused
+    sleeping: Atomic<bool>,
+    /// The endpoints a sleep stopped, bit = index
+    sleep_stopped: Atomic<u32>,
+    /// The AP idle notice was sent and the wake notice is owed
+    ap_idle: Atomic<bool>,
+    /// The firmware crashed: it hears nothing more, and sleeps go on without it
+    crashed: Atomic<bool>,
     #[pin]
     hid_listeners: Mutex<KVec<ListenerEntry>>,
     #[pin]
@@ -678,6 +867,8 @@ impl WorkItem for AopServiceRegisterWork {
     type Pointer = Pin<KBox<AopServiceRegisterWork>>;
 
     fn run(this: Pin<KBox<AopServiceRegisterWork>>) {
+        // Held until the device has been registered: the registration takes
+        // its own reference on the node only then.
         let fwnode = this
             .data
             .dev
@@ -692,12 +883,16 @@ impl WorkItem for AopServiceRegisterWork {
             data: &this.service as *const EPICService as *const _,
             size_data: mem::size_of::<EPICService>(),
             dma_mask: 0,
-            fwnode: fwnode.map(|x| x.as_raw()).unwrap_or(ptr::null_mut()),
+            fwnode: fwnode
+                .as_ref()
+                .map(|x| x.as_raw())
+                .unwrap_or(ptr::null_mut()),
             swnode: ptr::null_mut(),
             properties: ptr::null_mut(),
             of_node_reused: false,
         };
         let pdev = unsafe { from_err_ptr(bindings::platform_device_register_full(&info)) };
+        drop(fwnode);
         match pdev {
             Err(e) => {
                 dev_err!(
@@ -728,6 +923,11 @@ impl AopData {
                         new_mutex!(AFKEndpoint::new(AFK_ENDPOINT_START + i as u8))
                     }),
                     ep_shutdown <- FutureValue::pin_init(),
+                    ep_sleep <- pin_init::pin_init_array_from_fn(|_| FutureValue::pin_init()),
+                    sleeping: Atomic::new(false),
+                    sleep_stopped: Atomic::new(0),
+                    ap_idle: Atomic::new(false),
+                    crashed: Atomic::new(false),
                     hid_listeners <- new_mutex!(KVec::new()),
                     subdevices <- new_mutex!(KVec::new()),
                 }
@@ -736,6 +936,8 @@ impl AopData {
         )
     }
     fn start(&self) -> Result<()> {
+        // A firmware started (again) hasn't crashed: sleeps include it.
+        self.crashed.store(false, Release);
         {
             let mut guard = self.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().unwrap();
@@ -810,6 +1012,217 @@ impl AopData {
         Ok(())
     }
 
+    fn sleep_answered(&self, endpoint: u8) {
+        if let Some(index) = afk_endpoint_index(endpoint) {
+            self.ep_sleep[index].complete(());
+        }
+    }
+
+    /// Whether RTKit has endpoint `ep`: start() started every such AFK endpoint.
+    fn has_endpoint(&self, ep: u8) -> bool {
+        let mut guard = self.rtkit.lock();
+        match guard.as_mut().as_pin_mut() {
+            Some(rtk) => rtk.has_endpoint(ep),
+            None => false,
+        }
+    }
+
+    /// Sends `msg` to one endpoint and waits for its answer.
+    fn sleep_switch(&self, endpoint: u8, msg: u64) -> Result<()> {
+        let index = afk_endpoint_index(endpoint).ok_or(EINVAL)?;
+        self.ep_sleep[index].reset();
+        {
+            let mut guard = self.rtkit.lock();
+            let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            rtk.send_message(endpoint, msg)?;
+        }
+        self.ep_sleep[index]
+            .wait_timeout(AFK_SLEEP_TIMEOUT_MS)
+            .ok_or(ETIMEDOUT)
+    }
+
+    /// Tells the firmware about the AP's power state (RTKit's AP power ON/IDLE). Waits with
+    /// the RTKit lock dropped: the answer shares a worker with messages that take it.
+    fn ap_power(&self, on: bool) -> Result<()> {
+        let rtk = (*self.rtkit.lock())
+            .as_ref()
+            .map(|rtk| rtk.as_raw())
+            .ok_or(ENODEV)?;
+        // SAFETY: the handle lives until removal, which holds the device lock that system
+        // sleep also runs under.
+        to_result(unsafe { bindings::apple_rtkit_ap_power(rtk, on) })
+    }
+
+    /// Puts back what `sleep_enter` did: the wake notice, then the stopped endpoints started.
+    fn sleep_undo(&self) {
+        if self.crashed.load(Acquire) {
+            self.sleep_stopped.store(0, Relaxed);
+            self.ap_idle.store(false, Relaxed);
+            self.sleeping.store(false, Release);
+            return;
+        }
+        let stopped = self.sleep_stopped.xchg(0, Relaxed);
+        let mut still = 0u32;
+        if self.ap_idle.xchg(false, Relaxed) {
+            if let Err(e) = self.ap_power(true) {
+                dev_err!(self.dev, "Wake notice not answered ({:?})", e);
+            }
+        }
+        for index in 0..AFK_ENDPOINT_COUNT as usize {
+            if stopped & (1 << index) == 0 {
+                continue;
+            }
+            let endpoint = AFK_ENDPOINT_START + index as u8;
+            if let Err(e) = self.sleep_switch(endpoint, AFK_MSG_START) {
+                // Kept as stopped: the next sleep's undo sends its START again, and its calls
+                // meanwhile fail after EPIC_CALL_TIMEOUT_MS instead of hanging.
+                dev_err!(self.dev, "Endpoint {:#04x} did not restart ({:?})", endpoint, e);
+                still |= 1 << index;
+            }
+        }
+        self.sleep_stopped.store(still, Relaxed);
+        self.sleeping.store(false, Release);
+        if stopped != 0 {
+            dev_dbg!(self.dev, "AP on notice sent and endpoints restarted after a sleep\n");
+        }
+    }
+
+    /// macOS's sleep notices (the bench's AOPSEND group): one EPIC notify per endpoint, each
+    /// waited for. One that isn't there, or doesn't answer, is logged and skipped. A call left
+    /// unanswered keeps its tag until its answer comes (asahi's call slots have no abandon).
+    fn sleep_notices(&self) {
+        // SAFETY: only reads a bench switch (sleep-seq's aop_quiet).
+        let quiet = unsafe { bindings::apple_sleep_bench_aop_quiet() };
+        for &(ep, channel) in AOP_SLEEP_NOTICES_MACOS_T6020 {
+            // aop_quiet bit 0: wakehint on its announced channel (pd633 answered 0xe00002c7 on 0).
+            let channel = if ep == 0x25 && quiet & 1 != 0 {
+                AOP_WAKEHINT_CHANNEL_T6020
+            } else {
+                channel
+            };
+            let Some(idx) = afk_endpoint_index(ep) else {
+                continue;
+            };
+            if !self.has_endpoint(ep) {
+                dev_info!(self.dev, "sleep notice: endpoint {:#04x} not there, skipped\n", ep);
+                continue;
+            }
+            let call = {
+                let mut rtk_guard = self.rtkit.lock();
+                let Some(mut rtk) = rtk_guard.as_mut().as_pin_mut() else {
+                    return;
+                };
+                let mut ep_guard = self.endpoints[idx].lock();
+                ep_guard.tx_magic_aop = true;
+                let r = ep_guard.epic_notify(
+                    self,
+                    rtk.as_mut(),
+                    channel,
+                    AOP_SLEEP_NOTICE_SUBTYPE,
+                    &[0u8; AOP_SLEEP_NOTICE_LEN],
+                    None,
+                );
+                ep_guard.tx_magic_aop = false;
+                r
+            };
+            match call {
+                Err(e) => dev_err!(self.dev, "sleep notice: endpoint {:#04x} not sent ({:?})\n", ep, e),
+                Ok(call) => match call.wait_timeout(AFK_SLEEP_TIMEOUT_MS) {
+                    Some(res) => dev_info!(
+                        self.dev,
+                        "sleep notice: endpoint {:#04x} channel {:#x} answered {:#x}\n",
+                        ep,
+                        channel,
+                        res.retcode
+                    ),
+                    None => dev_err!(
+                        self.dev,
+                        "sleep notice: endpoint {:#04x} channel {:#x} not answered in {} ms\n",
+                        ep,
+                        channel,
+                        AFK_SLEEP_TIMEOUT_MS
+                    ),
+                },
+            }
+        }
+    }
+
+    /// The AOP keeps running through a firmware-driven suspend: it stops its endpoints and
+    /// hears the AP's power state, then the reverse after a wake, with no firmware restart
+    /// (aurora, measured on T8140; native5's t6020 bench order and notices behind its groups).
+    fn sleep_enter(&self) -> Result<()> {
+        self.sleeping.store(true, Release);
+        if self.crashed.load(Acquire) {
+            dev_warn!(self.dev, "firmware crashed: sleeping without it\n");
+            return Ok(());
+        }
+        // SAFETY: only reads flags. The bench's AOPORDER group (t6020 sleep-seq bit 62).
+        let macos = unsafe { bindings::apple_sleep_bench_aop_macos_order() };
+        let all: KVec<u8> = {
+            let mut v = KVec::new();
+            for i in 0..AFK_ENDPOINT_COUNT {
+                v.push(AFK_ENDPOINT_START + i, GFP_KERNEL)?;
+            }
+            v
+        };
+        let order: &[u8] = if macos { AOP_SLEEP_ORDER_MACOS_T6020 } else { &all };
+        // SAFETY: only reads flags. The bench's AOPSEND group (bit 63): macOS's notices, after
+        // its first SLEEP.
+        let mut notices = unsafe { bindings::apple_sleep_bench_aop_notices() };
+        if notices && order.first() != Some(&0x26) {
+            self.sleep_notices();
+            notices = false;
+        }
+        let mut result = Ok(());
+        for &endpoint in order {
+            let Some(index) = afk_endpoint_index(endpoint) else {
+                continue;
+            };
+            if !self.has_endpoint(endpoint) {
+                continue;
+            }
+            // One the last undo couldn't start again is still stopped: the undo retries it.
+            // Unless its START_ACK came late (it's in ep_sleep): then it runs, and is slept.
+            if self.sleep_stopped.load(Relaxed) & (1 << index) != 0 {
+                if self.ep_sleep[index].val.lock().is_none() {
+                    continue;
+                }
+                self.sleep_stopped
+                    .store(self.sleep_stopped.load(Relaxed) & !(1 << index), Relaxed);
+            }
+            // Marked before the wait: a SLEEP that went out but wasn't answered may still have
+            // stopped it, so the undo STARTs every endpoint a SLEEP was sent to (rv-dpaudio).
+            self.sleep_stopped
+                .store(self.sleep_stopped.load(Relaxed) | (1 << index), Relaxed);
+            result = self.sleep_switch(endpoint, AFK_MSG_SLEEP).inspect_err(|e| {
+                dev_err!(self.dev, "Endpoint {:#04x} did not stop ({:?})", endpoint, e);
+            });
+            if result.is_err() {
+                break;
+            }
+            if notices && endpoint == 0x26 {
+                self.sleep_notices();
+                notices = false;
+            }
+        }
+        if notices {
+            self.sleep_notices();
+        }
+        if result.is_ok() {
+            // Set first: a notice without an answer may still have been taken.
+            self.ap_idle.store(true, Relaxed);
+            result = self.ap_power(false).inspect_err(|e| {
+                dev_err!(self.dev, "Sleep notice not answered ({:?})", e);
+            });
+        }
+        if result.is_err() {
+            self.sleep_undo();
+        } else {
+            dev_dbg!(self.dev, "Endpoints stopped and AP idle notice answered for a sleep\n");
+        }
+        result
+    }
+
     fn patch_bootargs(
         &self,
         aop_mmio: &Mmio<'_, Region<AOP_MMIO_SIZE>>,
@@ -840,8 +1253,39 @@ impl AopData {
     }
 }
 
+impl AopData {
+    /// Waits a bounded time for the reply to `call` on endpoint `ep_idx` (aurora's wait_call).
+    fn wait_call(
+        &self,
+        ep_idx: usize,
+        svc: &EPICService,
+        subtype: u16,
+        call: Arc<FutureValue<CallResult>>,
+    ) -> Result<CallResult> {
+        if let Some(res) = call.wait_timeout(EPIC_CALL_TIMEOUT_MS) {
+            return Ok(res);
+        }
+        self.endpoints[ep_idx].lock().abandon_call(&call);
+        // The reply may have come in between: then it's ours after all.
+        if let Some(res) = call.wait_timeout(0) {
+            return Ok(res);
+        }
+        dev_err!(
+            self.dev,
+            "EPIC call {:#x} on channel {} timed out after {} ms",
+            subtype,
+            svc.channel,
+            EPIC_CALL_TIMEOUT_MS
+        );
+        Err(ETIMEDOUT)
+    }
+}
+
 impl AOP for AopData {
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
+        if self.sleeping.load(Acquire) {
+            return Err(EBUSY);
+        }
         let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
@@ -849,7 +1293,7 @@ impl AOP for AopData {
             let mut ep_guard = self.endpoints[ep_idx as usize].lock();
             ep_guard.epic_notify(self, rtk.as_mut(), svc.channel, subtype, msg_bytes, None)?
         };
-        Ok(call.wait().retcode)
+        Ok(self.wait_call(ep_idx as usize, svc, subtype, call)?.retcode)
     }
     fn epic_call_ret(
         &self,
@@ -858,6 +1302,9 @@ impl AOP for AopData {
         msg_bytes: &[u8],
         ret_len: usize,
     ) -> Result<(u32, KVec<u8>)> {
+        if self.sleeping.load(Acquire) {
+            return Err(EBUSY);
+        }
         let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
@@ -874,8 +1321,8 @@ impl AOP for AopData {
                 Some(ret_buf),
             )?
         };
-        let res = call.wait();
-        Ok((res.retcode, res.extra_data.unwrap()))
+        let res = self.wait_call(ep_idx as usize, svc, subtype, call)?;
+        Ok((res.retcode, res.extra_data.ok_or(EIO)?))
     }
     fn add_fakehid_listener(
         &self,
@@ -935,6 +1382,7 @@ impl rtkit::Operations for AopData {
     }
 
     fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
+        data.crashed.store(true, Release);
         dev_err!(data.dev, "AOP firmware crashed");
     }
 }
@@ -980,11 +1428,66 @@ kernel::of_device_table!(
     ]
 );
 
+/// # Safety
+///
+/// `dev` is a bound AOP device: its drvdata is the `AopDriver` probe returned.
+unsafe fn aop_from_dev<'a>(dev: *mut bindings::device) -> &'a AopData {
+    // SAFETY: by the caller's contract, drvdata is the boxed `AopDriver`.
+    let driver = unsafe { &*bindings::dev_get_drvdata(dev).cast::<AopDriver>() };
+    let data: *const dyn AOP = &*driver.0;
+    // SAFETY: probe made this `Arc<dyn AOP>` from an `Arc<AopData>`.
+    unsafe { &*data.cast::<AopData>() }
+}
+
+/// A sleep that reaches the firmware, or the bench's own switch (apple_sleep.aop_sleep). Off,
+/// suspend_late returns at once and the resume finds nothing to undo: the sensors, mic and ALS
+/// behave as before.
+///
+/// # Safety
+///
+/// Called by the PM core with a bound AOP device.
+unsafe extern "C" fn aop_suspend_late(dev: *mut bindings::device) -> c_int {
+    // SAFETY: only reads flags.
+    if !unsafe { bindings::pm_suspend_via_firmware() }
+        && !unsafe { bindings::apple_sleep_bench_aop_sleep() }
+    {
+        return 0;
+    }
+    // SAFETY: by this function's contract.
+    match unsafe { aop_from_dev(dev) }.sleep_enter() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// # Safety
+///
+/// Called by the PM core with a bound AOP device.
+unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
+    // SAFETY: by this function's contract.
+    let aop = unsafe { aop_from_dev(dev) };
+    if aop.sleeping.load(Acquire) {
+        aop.sleep_undo();
+    }
+    0
+}
+
+static AOP_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
+    suspend_late: Some(aop_suspend_late),
+    resume: Some(aop_resume),
+    // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
+    ..unsafe { core::mem::zeroed() }
+};
+
 impl platform::Driver for AopDriver {
     type IdInfo = &'static AopHwConfig;
     type Data<'bound> = AopDriver;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+
+    fn pm_ops() -> Option<&'static bindings::dev_pm_ops> {
+        Some(&AOP_PM_OPS)
+    }
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,

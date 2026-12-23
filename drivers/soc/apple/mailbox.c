@@ -32,6 +32,7 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
+#define APPLE_ASC_MBOX_CONTROL_RECV_ENABLE BIT(0)
 #define APPLE_ASC_MBOX_CONTROL_FULL BIT(16)
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
 
@@ -137,17 +138,26 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 			writel_relaxed(mbox->hw->irq_bit_send_empty,
 				       mbox->regs + mbox->hw->irq_ack);
 		}
-		enable_irq(mbox->irq_send_empty);
 		reinit_completion(&mbox->tx_empty);
+		if (!mbox->tx_irq_unmasked) {
+			mbox->tx_irq_unmasked = true;
+			enable_irq(mbox->irq_send_empty);
+		}
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
 		t = wait_for_completion_interruptible_timeout(
 			&mbox->tx_empty,
 			msecs_to_jiffies(APPLE_MBOX_TX_TIMEOUT));
-		if (t < 0)
-			return t;
-		else if (t == 0)
-			return -ETIMEDOUT;
+		if (t <= 0) {
+			/* A late IRQ may already have masked this under tx_lock. */
+			spin_lock_irqsave(&mbox->tx_lock, flags);
+			if (mbox->tx_irq_unmasked) {
+				disable_irq_nosync(mbox->irq_send_empty);
+				mbox->tx_irq_unmasked = false;
+			}
+			spin_unlock_irqrestore(&mbox->tx_lock, flags);
+			return t < 0 ? t : -ETIMEDOUT;
+		}
 
 		spin_lock_irqsave(&mbox->tx_lock, flags);
 		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
@@ -175,7 +185,10 @@ static irqreturn_t apple_mbox_send_empty_irq(int irq, void *data)
 	 * it at the main controller again.
 	 */
 	spin_lock(&mbox->tx_lock);
-	disable_irq_nosync(mbox->irq_send_empty);
+	if (mbox->tx_irq_unmasked) {
+		disable_irq_nosync(mbox->irq_send_empty);
+		mbox->tx_irq_unmasked = false;
+	}
 	complete(&mbox->tx_empty);
 	spin_unlock(&mbox->tx_lock);
 
@@ -195,7 +208,9 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 			APPLE_MBOX_MSG1_MSG,
 			readq_relaxed(mbox->regs + mbox->hw->i2a_recv1));
 
-		mbox->rx(mbox, msg, mbox->cookie);
+		/* Detached by a sleep stop (rtkit): the message is dropped, as aurora's */
+		if (mbox->rx)
+			mbox->rx(mbox, msg, mbox->cookie);
 		ret++;
 		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	}
@@ -282,6 +297,40 @@ void apple_mbox_stop(struct apple_mbox *mbox)
 	pm_runtime_put_autosuspend(mbox->dev);
 }
 EXPORT_SYMBOL(apple_mbox_stop);
+
+/*
+ * For firmware that powers itself down (the SEP's SLEEP, aurora): bit 0 of the
+ * receive control word, cleared so nothing more is taken from the outbox, set
+ * again at the wake. Only callers that ask.
+ */
+void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
+{
+	unsigned long flags;
+	u32 val;
+
+	spin_lock_irqsave(&mbox->rx_lock, flags);
+	val = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	val = enabled ? val | APPLE_ASC_MBOX_CONTROL_RECV_ENABLE :
+			val & ~APPLE_ASC_MBOX_CONTROL_RECV_ENABLE;
+	writel_relaxed(val, mbox->regs + mbox->hw->i2a_control);
+	spin_unlock_irqrestore(&mbox->rx_lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_set_recv_enabled);
+
+/* No receive interrupt, so no handler reads the mailbox, until the release (nests). */
+void apple_mbox_hold_rx(struct apple_mbox *mbox)
+{
+	if (mbox->irq_recv_not_empty >= 0)
+		disable_irq(mbox->irq_recv_not_empty);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_hold_rx);
+
+void apple_mbox_release_rx(struct apple_mbox *mbox)
+{
+	if (mbox->irq_recv_not_empty >= 0)
+		enable_irq(mbox->irq_recv_not_empty);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_release_rx);
 
 struct apple_mbox *apple_mbox_get(struct device *dev, int index)
 {

@@ -26,6 +26,12 @@
 #define QUIRK_NO_CLX					BIT(1)
 /* Need to keep power on while USB4 port is in redrive mode */
 #define QUIRK_KEEP_POWER_IN_DP_REDRIVE			BIT(2)
+/* DP IN adapters need non-flow-controlled buffers for the DP video path */
+#define QUIRK_DP_IN_NFC_BUFFERS				BIT(3)
+/* DP tunnels from this router's DP IN adapters run at HBR2 at most */
+#define QUIRK_DP_IN_MAX_HBR2				BIT(4)
+/* NFC buffers macOS gives an Apple host router DP IN adapter (ADP_CS_4) */
+#define APPLE_DP_IN_NFC_BUFFERS				5
 
 /**
  * struct tb_nvm - Structure holding NVM information
@@ -766,6 +772,7 @@ static inline int tb_port_write(struct tb_port *port, const void *buffer,
 
 struct tb *icm_probe(struct tb_nhi *nhi);
 struct tb *tb_probe(struct tb_nhi *nhi);
+void tb_reoffer_dp_in(struct tb *tb);
 
 extern const struct device_type tb_domain_type;
 extern const struct device_type tb_retimer_type;
@@ -1465,6 +1472,8 @@ int usb4_port_retimer_nvm_read(struct tb_port *port, u8 index,
 			       unsigned int address, void *buf, size_t size);
 
 int usb4_usb3_port_max_link_rate(struct tb_port *port);
+int usb4_usb3_port_consumed_bandwidth(struct tb_port *port, int *upstream_bw,
+				      int *downstream_bw);
 int usb4_usb3_port_allocated_bandwidth(struct tb_port *port, int *upstream_bw,
 				       int *downstream_bw);
 int usb4_usb3_port_allocate_bandwidth(struct tb_port *port, int *upstream_bw,

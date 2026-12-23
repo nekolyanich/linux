@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+obj-$(CONFIG_APPLE_DP_SWITCH) += dp-switch.o
+
 obj-$(CONFIG_APPLE_DOCKCHANNEL) += apple-dockchannel.o
 apple-dockchannel-y = dockchannel.o
 
@@ -22,6 +24,13 @@ apple-tunable-y = tunable.o
 
 obj-$(CONFIG_APPLE_AOP) += aop.o
 
-obj-$(CONFIG_APPLE_SEP) += sep.o
+obj-$(CONFIG_APPLE_SOC_SLEEP) += apple-sleep.o
+apple-sleep-y = sleep.o sleep-seq.o
 
-obj-$(CONFIG_APPLE_PMP) += pmp.o
+obj-$(CONFIG_APPLE_SEP) += apple-sep.o
+apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o crypto_shim.o \
+	       sensor_shim.o p256_shim.o trusted_shim.o work_shim.o pm_shim.o diag_shim.o \
+	       fv_stub.o key_shim.o touch_shim.o
+
+obj-$(CONFIG_APPLE_PMP) += apple-pmp.o
+apple-pmp-y := pmp.o pmp-export.o

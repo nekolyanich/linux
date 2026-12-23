@@ -1003,10 +1003,19 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @pre_host_resume: Before xHCI touches the core at a system resume; an error keeps it away,
+ *	a positive return tells xHCI that the controller lost its state (aurora's, by function)
+ * @pre_host_suspend: Before xHCI halts and saves its state at a system suspend; an error
+ *	refuses the suspend (Tanabota keep2)
+ * @post_host_resume: After xHCI resumed, before its root hubs do; @xhci_regs is xHCI's
+ *	capability base (Tanabota keep2)
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	int	(*pre_host_resume)(struct dwc3 *dwc);
+	int	(*pre_host_suspend)(struct dwc3 *dwc);
+	void	(*post_host_resume)(struct dwc3 *dwc, void __iomem *xhci_regs);
 };
 
 /**

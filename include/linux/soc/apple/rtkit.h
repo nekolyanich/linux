@@ -112,6 +112,26 @@ void apple_rtkit_free(struct apple_rtkit *rtk);
 int apple_rtkit_reinit(struct apple_rtkit *rtk);
 
 /*
+ * Like apple_rtkit_reinit(), for a co-processor put to idle that resumes from its saved context: it keeps the
+ * shared buffers it was given, so they stay mapped; only the mailbox and the power handshake restart.
+ */
+int apple_rtkit_reinit_keep(struct apple_rtkit *rtk);
+
+/* Stop receiving before an idled co-processor sleeps; its buffers stay put. */
+void apple_rtkit_detach_keep(struct apple_rtkit *rtk);
+
+/* Whether a warm session refused a changed buffer request since its reinit: the caller restarts it cold. */
+bool apple_rtkit_keep_refused(struct apple_rtkit *rtk);
+
+/*
+ * Set how long each handshake step (power state and endpoint map replies)
+ * waits for the co-processor, for one that is known to answer slowly. Call
+ * before apple_rtkit_boot(). Zero restores the default of 1000 ms.
+ */
+void apple_rtkit_set_handshake_timeout(struct apple_rtkit *rtk,
+				       unsigned int timeout_ms);
+
+/*
  * Handle RTKit's boot process. Should be called after the CPU of the
  * co-processor has been started.
  */
@@ -121,6 +141,12 @@ int apple_rtkit_boot(struct apple_rtkit *rtk);
  * Quiesce the co-processor.
  */
 int apple_rtkit_quiesce(struct apple_rtkit *rtk);
+
+/*
+ * Bring back a co-processor that answered no part of a wake (no power state acknowledged): AP ON,
+ * AP quiesced, IOP quiesced (may go unanswered), then reinit. -EBUSY if it acknowledged anything.
+ */
+int apple_rtkit_unstick(struct apple_rtkit *rtk);
 
 /*
  * Wake the co-processor up from hibernation mode.
@@ -185,6 +211,44 @@ int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
  * @rtk:            RTKit reference
  */
 int apple_rtkit_poll(struct apple_rtkit *rtk);
+
+/*
+ * Tell a coprocessor that keeps running through a system sleep the AP's power
+ * state: idle (@on false) before the sleep, on after the wake. The _noirq
+ * variant polls for the reply, for the noirq phase.
+ */
+int apple_rtkit_ap_power(struct apple_rtkit *rtk, bool on);
+int apple_rtkit_ap_power_noirq(struct apple_rtkit *rtk, bool on);
+
+/*
+ * A coprocessor's sleep with its session kept (aurora): idle it and stop its
+ * CPU (@cpu_control is its ASC CPU_CONTROL word); after the wake restart the
+ * session warm, keeping its endpoints and buffers, and run the CPU again.
+ * power_cycled_return() is the same after its power was cycled without a
+ * system sleep. warm_restart() alone restarts the session.
+ */
+int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
+int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+int apple_rtkit_warm_restart(struct apple_rtkit *rtk);
+void apple_rtkit_mailbox_off(struct apple_rtkit *rtk);
+void apple_rtkit_set_warm_epmap_mask(struct apple_rtkit *rtk, u32 last_mask);
+
+/*
+ * With interrupts off (aurora): AP and IOP idle with their acks polled, then
+ * the CPU's status waited for down; or only the AP idle notice (0x201), no IOP
+ * state, no CPU stop. @us gets the time spent waiting.
+ */
+int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_control,
+				  unsigned int *us);
+int apple_rtkit_ap_idle_polled(struct apple_rtkit *rtk, unsigned int *us);
+
+/* Echo the firmware's OSLOG counters (off by default), as macOS does: a DCP after a warm restart */
+void apple_rtkit_set_oslog_echo(struct apple_rtkit *rtk, bool echo);
+/* Bench: apple_rtkit_idle() with a timeout per ack and a hook after the AP request */
+int apple_rtkit_bench_idle(struct apple_rtkit *rtk, unsigned int timeout_ms,
+			   void (*after_ap_send)(void *data), void *data);
+void apple_rtkit_bench_states(struct apple_rtkit *rtk, unsigned int *ap, unsigned int *iop);
 
 /*
  * Checks if an endpoint with a given index exists

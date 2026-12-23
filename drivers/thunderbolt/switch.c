@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/string_helpers.h>
 
+#include "nhi.h"
 #include "tb.h"
 
 /* Switch NVM support */
@@ -575,7 +576,9 @@ int tb_port_add_nfc_credits(struct tb_port *port, int credits)
 	 * USB4 restricts programming NFC buffers to lane adapters only
 	 * so skip other ports.
 	 */
-	if (tb_switch_is_usb4(port->sw) && !tb_port_is_null(port))
+	if (tb_switch_is_usb4(port->sw) && !tb_port_is_null(port) &&
+	    !(tb_port_is_dpin(port) &&
+	      (port->sw->quirks & QUIRK_DP_IN_NFC_BUFFERS)))
 		return 0;
 
 	nfc_credits = port->config.nfc_credits & ADP_CS_4_NFC_BUFFERS_MASK;
@@ -3691,6 +3694,9 @@ void tb_switch_suspend(struct tb_switch *sw, bool runtime)
 		flags |= TB_WAKE_ON_CONNECT | TB_WAKE_ON_DISCONNECT;
 		flags |= TB_WAKE_ON_USB4 | TB_WAKE_ON_USB3 | TB_WAKE_ON_PCIE;
 	}
+
+	if (!runtime && (sw->tb->nhi->quirks & QUIRK_NO_SYSTEM_SLEEP))
+		return;
 
 	tb_switch_set_wake(sw, flags, runtime);
 

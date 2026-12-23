@@ -3,6 +3,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/completion.h>
+#include <linux/mux/apple-display-crossbar.h>
+#include <linux/phy/apple-atc.h>
 #include <linux/phy/phy.h>
 #include <linux/delay.h>
 
@@ -79,11 +81,13 @@ int dptxport_validate_connection(struct apple_epic_service *service, u8 core,
 		     FIELD_PREP(DCPDPTX_REMOTE_PORT_ATC, atc) |
 		     FIELD_PREP(DCPDPTX_REMOTE_PORT_DIE, die) |
 		     DCPDPTX_REMOTE_PORT_CONNECTED;
+	/* macOS passes 0x101 for a tunnelled DP IN (target core = dfp port) */
+	u32 unk_field = service->ep->dcp->dptx_tunneled ? 0x101 : 0x100;
 
 	trace_dptxport_validate_connection(dptx, core, atc, die);
 
 	cmd.target = cpu_to_le32(target);
-	cmd.unk = cpu_to_le32(0x100);
+	cmd.unk = cpu_to_le32(unk_field);
 	ret = afk_service_call(service, 0, 12, &cmd, sizeof(cmd), 40, &resp,
 			       sizeof(resp), 40);
 	if (ret)
@@ -91,7 +95,7 @@ int dptxport_validate_connection(struct apple_epic_service *service, u8 core,
 
 	if (le32_to_cpu(resp.target) != target)
 		return -EINVAL;
-	if (le32_to_cpu(resp.unk) != 0x100)
+	if ((le32_to_cpu(resp.unk) & 0xffff) != unk_field)
 		return -EINVAL;
 
 	return 0;
@@ -102,7 +106,9 @@ int dptxport_connect(struct apple_epic_service *service, u8 core, u8 atc,
 {
 	struct dptx_port *dptx = service->cookie;
 	struct dcpdptx_connection_cmd cmd, resp;
-	u32 unk_field = 0x0; // seen as 0x100 under some conditions
+	/* macOS: 0x101 for a tunnelled DP IN, 0x100 for DP alt mode it routes */
+	u32 unk_field = service->ep->dcp->dptx_tunneled ? 0x101 :
+			service->ep->dcp->switch_active ? 0x100 : 0x0;
 	int ret;
 	u32 target = FIELD_PREP(DCPDPTX_REMOTE_PORT_CORE, core) |
 		     FIELD_PREP(DCPDPTX_REMOTE_PORT_ATC, atc) |
@@ -120,7 +126,7 @@ int dptxport_connect(struct apple_epic_service *service, u8 core, u8 atc,
 
 	if (le32_to_cpu(resp.target) != target)
 		return -EINVAL;
-	if (le32_to_cpu(resp.unk) != unk_field)
+	if ((le32_to_cpu(resp.unk) & 0xffff) != unk_field)
 		dev_notice(service->ep->dcp->dev, "unexpected unk field in reply: 0x%x (0x%x)\n",
 			  le32_to_cpu(resp.unk), unk_field);
 
@@ -166,6 +172,20 @@ dptxport_call_get_max_drive_settings(struct apple_epic_service *service,
 		return -EINVAL;
 
 	reply->retcode = cpu_to_le32(0);
+	if (service->ep->dcp->dptx_tunneled) {
+		/*
+		 * macOS answers a tunnelled DP IN with data[16]=0, data[20]=3,
+		 * data[24]=3.
+		 */
+		u8 *r = reply_;
+
+		memset(r + 16, 0, min_t(size_t, reply_size - 16, 16));
+		if (reply_size >= 28) {
+			r[20] = 3;
+			r[24] = 3;
+		}
+		return 0;
+	}
 	reply->max_drive_settings[0] = cpu_to_le32(0x3);
 	reply->max_drive_settings[1] = cpu_to_le32(0x3);
 
@@ -251,13 +271,14 @@ static int dptxport_call_get_max_lane_count(struct apple_epic_service *service,
 	struct dptxport_apcall_lane_count *reply = reply_;
 	struct dptx_port *dptx = service->cookie;
 	struct apple_dcp *dcp = service->ep->dcp;
-	union phy_configure_opts phy_ops;
+	union phy_configure_opts phy_ops = {};
 	int ret;
 
 	if (reply_size < sizeof(*reply))
 		return -EINVAL;
 
-	ret = phy_validate(dptx->atcphy, PHY_MODE_DP, 0, &phy_ops);
+	/* tunnelled DP IN has no local phy: the USB4 DP adapter does x4 */
+	ret = dptx->atcphy ? phy_validate(dptx->atcphy, PHY_MODE_DP, 0, &phy_ops) : 0;
 	if (ret < 0) {
 		dev_err(dcp->dev, "phy_validate failed: %d\n", ret);
 		reply->retcode = cpu_to_le32(1);
@@ -355,6 +376,14 @@ static int
 dptxport_call_will_change_link_config(struct apple_epic_service *service)
 {
 	struct dptx_port *dptx = service->cookie;
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	/*
+	 * macOS takes the crossbar route down around every link (re)train and
+	 * routes it again at SetLinkRate.
+	 */
+	if (dcp->switch_active && READ_ONCE(dcp->xbar_selected))
+		apple_dpxbar_link_down(dcp->xbar);
 
 	dptx->phy_ops.dp.set_lanes = 0;
 	dptx->phy_ops.dp.set_rate = 0;
@@ -379,6 +408,7 @@ static int dptxport_call_set_link_rate(struct apple_epic_service *service,
 	struct dptx_port *dptx = service->cookie;
 	const struct dptxport_apcall_link_rate *request = data;
 	struct dptxport_apcall_link_rate *reply = reply_;
+	struct apple_dcp *dcp = service->ep->dcp;
 	u32 link_rate, phy_link_rate;
 	bool phy_set_rate = false;
 	int ret;
@@ -390,6 +420,23 @@ static int dptxport_call_set_link_rate(struct apple_epic_service *service,
 
 	link_rate = le32_to_cpu(request->link_rate);
 	trace_dptxport_call_set_link_rate(dptx, link_rate);
+
+	/*
+	 * A tunnelled DP IN gets its pixel clock and the crossbar FIFO/clock
+	 * route only once DCP sets the link rate, after the AUX phase, as in
+	 * macOS; a switched route taken down for a retrain comes back here too.
+	 * The clock comes first: the crossbar output needs it running.
+	 */
+	if (dcp->dptx_tunneled && dcp->tunnel_phy) {
+		ret = apple_atc_dp_tunnel_rate(dcp->tunnel_phy, dcp->dptx_core - 1,
+					       link_rate);
+		if (ret)
+			dev_warn(dcp->dev, "link rate %#x: tunnel clock failed: %d\n",
+				 link_rate, ret);
+	}
+	if ((dcp->dptx_tunneled || dcp->switch_active) &&
+	    READ_ONCE(dcp->xbar_selected) && link_rate)
+		apple_dpxbar_finish(dcp->xbar);
 
 	switch (link_rate) {
 	case LINK_RATE_RBR:
@@ -452,7 +499,11 @@ static int dptxport_call_get_supports_hpd(struct apple_epic_service *service,
 		return -EINVAL;
 
 	reply->retcode = cpu_to_le32(0);
-	reply->supported = cpu_to_le32(0);
+	/*
+	 * dp2hdmi HPD comes from a GPIO on the AP side. For a DP IN tunnelled
+	 * over USB4 macOS answers 1.
+	 */
+	reply->supported = cpu_to_le32(service->ep->dcp->dptx_tunneled ? 1 : 0);
 	return 0;
 }
 
@@ -512,7 +563,7 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			 size_t reply_size)
 {
 	struct dptx_port *dptx = service->cookie;
-	trace_dptxport_apcall(dptx, idx, data_size);
+	trace_dptxport_apcall(dptx, 0, idx, data_size);
 
 	switch (idx) {
 	case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
@@ -553,6 +604,14 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 	case DPTX_APCALL_DEACTIVATE:
 		return dptxport_call_deactivate(service, data, data_size,
 						reply, reply_size);
+	case DPTX_APCALL_SET_TILED_DISPLAY_HINTS:
+		/*
+		 * macOS echoes this one verbatim: the first word is a field (DCP
+		 * sends 1), not a retcode, and zeroing it leaves the sink without
+		 * modes (tunnelled DP IN to a Dell U2725QE).
+		 */
+		memcpy(reply, data, min(reply_size, data_size));
+		return 0;
 	default:
 		/* just try to ACK and hope for the best... */
 		dev_info(service->ep->dcp->dev, "DPTXPort: acking unhandled call %u\n",
@@ -589,6 +648,8 @@ static void dptxport_init(struct apple_epic_service *service, const char *name,
 		service->ep->dcp->dptxport[unit].unit = unit;
 		service->ep->dcp->dptxport[unit].service = service;
 		service->ep->dcp->dptxport[unit].enabled = true;
+		if (service->ep->dcp->dp_switch)
+			dp_switch_kick();
 		service->cookie = (void *)&service->ep->dcp->dptxport[unit];
 		complete(&service->ep->dcp->dptxport[unit].enable_completion);
 		break;
@@ -598,11 +659,69 @@ static void dptxport_init(struct apple_epic_service *service, const char *name,
 	}
 }
 
+/*
+ * Group 1 calls 3 and 4 come around link (re)configuration, audio prepare
+ * included. They carry a lane count at +0x10 in (1, 3) and at +0x00 in
+ * (1, 4); the J700 code reads (1, 3) as drive settings with levels per
+ * lane from +0x20, and its group 0 GET (0, 4) has the count at +0x00.
+ * macOS 13 acks both with the request, (1, 3) with +0x00..0x03
+ * cleared and (1, 4) with +0x10..0x13 and +0x20 to the end cleared, so
+ * what DCP left there does not go back (42 of 42 traced pairs on t6020,
+ * 13.5 firmware: TV through a USB-C to HDMI adapter, Dell over TB).
+ */
+static int dptxport_call_group1(u32 command, const void *data,
+				size_t data_size, void *reply, size_t reply_size)
+{
+	size_t size = min(reply_size, data_size);
+
+	memcpy(reply, data, size);
+	if (command == 3) {
+		memset(reply, 0, min_t(size_t, size, 0x4));
+	} else if (size > 0x10) {
+		memset(reply + 0x10, 0, min_t(size_t, size - 0x10, 0x4));
+		if (size > 0x20)
+			memset(reply + 0x20, 0, size - 0x20);
+	}
+	return 0;
+}
+
+static int dptxport_group_call(struct apple_epic_service *service, u16 group,
+			       u32 command, const void *data, size_t size,
+			       void *reply, size_t room)
+{
+	struct dptx_port *dptx = service->cookie;
+
+	if (!group)
+		return dptxport_call(service, command, data, size, reply, room);
+
+	trace_dptxport_apcall(dptx, group, command, size);
+	dev_dbg(service->ep->dcp->dev, "DPTXPort: APCALL %u:%u (%zu bytes)\n",
+		group, command, size);
+	if (size)
+		print_hex_dump_debug("DPTXPort: apcall data: ",
+				     DUMP_PREFIX_OFFSET, 16, 1, data,
+				     min(size, (size_t)64), true);
+
+	if (group == 1 && (command == 3 || command == 4))
+		return dptxport_call_group1(command, data, size, reply, room);
+
+	/*
+	 * Echo it, as group 0 acks an unhandled call: no reply might stall
+	 * DCP's caller.
+	 */
+	dev_warn_ratelimited(service->ep->dcp->dev,
+			     "DPTXPort: unknown AP call %u:%u, echoing it\n",
+			     group, command);
+	memcpy(reply, data, min(room, size));
+	return 0;
+}
+
 static const struct apple_epic_service_ops dptxep_ops[] = {
 	{
 		.name = "AppleDCPDPTXRemotePort",
 		.init = dptxport_init,
 		.call = dptxport_call,
+		.call_v2 = dptxport_group_call,
 	},
 	{}
 };

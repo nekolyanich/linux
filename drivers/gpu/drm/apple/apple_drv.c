@@ -27,6 +27,7 @@
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_file.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_simple_kms_helper.h>
@@ -34,9 +35,12 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_module.h>
 #include <drm/drm_of.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_fixed.h>
+
+#include <linux/soc/apple/boot-crumb.h>
 
 #include "dcp.h"
 #include "plane.h"
@@ -66,6 +70,81 @@ static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
 }
 
+/*
+ * Connector properties outlive the compositor that set them: after it exits
+ * the console or a boot splash would inherit HDR_OUTPUT_METADATA (PQ) and
+ * BT.2020 and have its SDR frames shown as PQ, on the panel as EDR at its
+ * peak. When a former master closes and none has taken over, take its outputs
+ * back to SDR with the commit an HDR-off from it would make. A master that
+ * only drops master for a VT switch keeps its state (aurora a0b92325).
+ */
+static void apple_drm_reset_hdr(struct drm_device *dev)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_connector_list_iter iter;
+	struct drm_atomic_commit *state;
+	struct drm_connector *conn;
+	bool changed;
+	int ret;
+
+	drm_modeset_acquire_init(&ctx, 0);
+	state = drm_atomic_commit_alloc(dev);
+	if (!state)
+		goto out_ctx;
+	state->acquire_ctx = &ctx;
+retry:
+	changed = false;
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex, &ctx);
+	if (ret)
+		goto out;
+	drm_connector_list_iter_begin(dev, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		struct drm_connector_state *cs = conn->state;
+
+		if (!cs->crtc || (!cs->hdr_output_metadata &&
+				  cs->colorspace == DRM_MODE_COLORIMETRY_DEFAULT))
+			continue;
+		cs = drm_atomic_get_connector_state(state, conn);
+		if (IS_ERR(cs)) {
+			ret = PTR_ERR(cs);
+			break;
+		}
+		drm_property_blob_put(cs->hdr_output_metadata);
+		cs->hdr_output_metadata = NULL;
+		cs->colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+		changed = true;
+	}
+	drm_connector_list_iter_end(&iter);
+	if (!ret && changed)
+		ret = drm_atomic_commit(state);
+out:
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (ret)
+		drm_warn(dev, "HDR output state kept after the DRM master left (%d)\n",
+			 ret);
+	drm_atomic_commit_put(state);
+out_ctx:
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+}
+
+static void apple_drm_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	bool unowned;
+
+	if (!file->was_master)
+		return;
+	mutex_lock(&drm->master_mutex);
+	unowned = !drm->master;
+	mutex_unlock(&drm->master_mutex);
+	if (unowned)
+		apple_drm_reset_hdr(drm);
+}
+
 static const struct drm_driver apple_drm_driver = {
 	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(apple_drm_gem_dumb_create),
 	DRM_FBDEV_DMA_DRIVER_OPS,
@@ -75,6 +154,7 @@ static const struct drm_driver apple_drm_driver = {
 	.minor			= 0,
 	.driver_features	= DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.fops			= &apple_fops,
+	.postclose		= apple_drm_postclose,
 };
 
 static enum drm_connector_status
@@ -241,7 +321,36 @@ static void appledrm_connector_cleanup(struct drm_connector *connector)
 	kfree(to_apple_connector(connector));
 }
 
+/*
+ * frame_rate: how fast frames have reached this screen over the last second,
+ * from the DCP's swap completions ("50.0"); "0.0" with no frame in a second.
+ * Under VRR this is the screen's refresh rate within its range; without VRR
+ * it is the client's frame rate on the fixed refresh grid.
+ */
+static ssize_t frame_rate_show(struct device *kdev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_connector *ac = to_apple_connector(connector);
+	u64 mhz = ac->dcp ? dcp_frame_rate_mhz(ac->dcp) : 0;
+
+	return sysfs_emit(buf, "%llu.%llu\n", mhz / 1000, (mhz % 1000) / 100);
+}
+static DEVICE_ATTR_RO(frame_rate);
+
+static int apple_connector_late_register(struct drm_connector *connector)
+{
+	return device_create_file(connector->kdev, &dev_attr_frame_rate);
+}
+
+static void apple_connector_early_unregister(struct drm_connector *connector)
+{
+	device_remove_file(connector->kdev, &dev_attr_frame_rate);
+}
+
 static const struct drm_connector_funcs apple_connector_funcs = {
+	.late_register		= apple_connector_late_register,
+	.early_unregister	= apple_connector_early_unregister,
 	.fill_modes		= drm_helper_probe_single_connector_modes,
 	.destroy		= appledrm_connector_cleanup,
 	.reset			= drm_atomic_helper_connector_reset,
@@ -252,9 +361,46 @@ static const struct drm_connector_funcs apple_connector_funcs = {
 	.oob_hotplug_event	= apple_connector_oob_hotplug,
 };
 
+/*
+ * A DCP with both an HDMI-A and a switch connector drives one of them at a
+ * time; refuse to put its CRTC on the other. The output colour element
+ * follows Colorspace and HDR_OUTPUT_METADATA: a change of either is a mode
+ * set (dcp_crtc_check_hdr() then checks the timing has a PQ element).
+ */
+static int apple_connector_atomic_check(struct drm_connector *connector,
+					struct drm_atomic_commit *state)
+{
+	struct apple_connector *apple_connector = to_apple_connector(connector);
+	struct drm_connector_state *old_state, *new_state;
+	struct drm_crtc_state *crtc_state;
+
+	old_state = drm_atomic_get_old_connector_state(state, connector);
+	new_state = drm_atomic_get_new_connector_state(state, connector);
+	if (!new_state->crtc)
+		return 0;
+
+	if (new_state->crtc != old_state->crtc &&
+	    !dcp_connector_is_current(apple_connector->dcp, apple_connector))
+		return -EINVAL;
+
+	if (old_state->colorspace == new_state->colorspace &&
+	    drm_connector_atomic_hdr_metadata_equal(old_state, new_state))
+		return 0;
+
+	crtc_state = drm_atomic_get_crtc_state(state, new_state->crtc);
+	if (IS_ERR(crtc_state))
+		return PTR_ERR(crtc_state);
+	/* The EDR panel takes either with the next swap, its planes retagged. */
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP)
+		return drm_atomic_add_affected_planes(state, new_state->crtc);
+	crtc_state->mode_changed = true;
+	return 0;
+}
+
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs = {
 	.get_modes		= dcp_get_modes,
 	.mode_valid		= dcp_mode_valid,
+	.atomic_check		= apple_connector_atomic_check,
 };
 
 static const struct drm_crtc_helper_funcs apple_crtc_helper_funcs = {
@@ -265,6 +411,80 @@ static const struct drm_crtc_helper_funcs apple_crtc_helper_funcs = {
 	.atomic_disable		= apple_crtc_atomic_disable,
 	.mode_fixup		= dcp_crtc_mode_fixup,
 };
+
+/*
+ * External displays can take a PQ BT.2020 signal where the firmware offers
+ * one (dcp_crtc_check_hdr()): Colorspace (Default, BT2020_RGB) and
+ * HDR_OUTPUT_METADATA, as aurora 2c3a6626 does for 26.x. The panel takes
+ * them where it has EDR headroom (dcp_panel_edr(), aurora 46ff84f8).
+ */
+static int apple_connector_attach_hdr(struct drm_connector *connector,
+				      struct platform_device *dcp)
+{
+	const u32 colorspaces = BIT(DRM_MODE_COLORIMETRY_BT2020_RGB);
+	int ret;
+
+	if (connector->connector_type == DRM_MODE_CONNECTOR_eDP) {
+		if (!dcp_panel_edr(dcp))
+			return 0;
+		ret = drm_mode_create_dp_colorspace_property(connector, colorspaces);
+	} else if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA)
+		ret = drm_mode_create_hdmi_colorspace_property(connector, colorspaces);
+	else
+		ret = drm_mode_create_dp_colorspace_property(connector, colorspaces);
+	if (ret)
+		return ret;
+	ret = drm_connector_attach_colorspace_property(connector);
+	if (ret)
+		return ret;
+	drm_connector_attach_hdr_output_metadata_property(connector);
+	return 0;
+}
+
+/*
+ * The display switch routes a DCP with a fixed HDMI port to Type-C ports as
+ * well; give those sinks a DisplayPort connector of their own on the same
+ * CRTC, so the HDMI-A connector names the HDMI port only. At most one of the
+ * two is ever connected.
+ */
+static int apple_probe_switch_connector(struct drm_device *drm,
+					struct platform_device *dcp,
+					struct apple_encoder *enc)
+{
+	struct apple_connector *connector;
+	int ret;
+
+	connector = kzalloc(sizeof(*connector), GFP_KERNEL);
+	if (!connector)
+		return -ENOMEM;
+	mutex_init(&connector->chunk_lock);
+	drm_connector_helper_add(&connector->base,
+				 &apple_connector_helper_funcs);
+
+	ret = drm_connector_init(drm, &connector->base, &apple_connector_funcs,
+				 DRM_MODE_CONNECTOR_DisplayPort);
+	if (ret) {
+		kfree(connector);
+		return ret;
+	}
+
+	connector->base.polled = DRM_CONNECTOR_POLL_HPD;
+	connector->connected = false;
+	connector->dcp = dcp;
+	INIT_WORK(&connector->hotplug_wq, dcp_hotplug);
+
+	dcp_link_switch_connector(dcp, connector);
+
+	ret = drm_connector_attach_encoder(&connector->base, &enc->base);
+	if (ret)
+		return ret;
+
+	ret = drm_connector_attach_vrr_capable_property(&connector->base);
+	if (ret)
+		return ret;
+
+	return apple_connector_attach_hdr(&connector->base, dcp);
+}
 
 static int apple_probe_per_dcp(struct device *dev,
 			       struct drm_device *drm,
@@ -359,7 +579,22 @@ static int apple_probe_per_dcp(struct device *dev,
 	crtc->dcp = dcp;
 	dcp_link(dcp, crtc, connector);
 
-	return drm_connector_attach_encoder(&connector->base, &enc->base);
+	ret = drm_connector_attach_encoder(&connector->base, &enc->base);
+	if (ret)
+		return ret;
+
+	ret = drm_connector_attach_vrr_capable_property(&connector->base);
+	if (ret)
+		return ret;
+
+	ret = apple_connector_attach_hdr(&connector->base, dcp);
+	if (ret)
+		return ret;
+
+	if (dcp_wants_switch_connector(dcp))
+		return apple_probe_switch_connector(drm, dcp, enc);
+
+	return 0;
 }
 
 static int apple_get_fb_resource(struct device *dev, const char *name,
@@ -656,8 +891,10 @@ static int apple_platform_resume(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
+	apple_spmi_boot_crumb(DRM_CRUMB_RESUME_IN);
 	if (apple)
 		drm_mode_config_helper_resume(&apple->drm);
+	apple_spmi_boot_crumb(DRM_CRUMB_RESUME_OUT);
 
 	return 0;
 }

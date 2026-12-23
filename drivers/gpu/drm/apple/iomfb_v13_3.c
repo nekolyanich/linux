@@ -22,6 +22,7 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A412", dcpep_set_digital_out_mode),
 	IOMFB_METHOD("A422", iomfbep_set_matrix),
 	IOMFB_METHOD("A426", iomfbep_get_color_remap_mode),
+	IOMFB_METHOD("A437", dcpep_set_block_dcp),
 	IOMFB_METHOD("A441", dcpep_set_parameter_dcp),
 	IOMFB_METHOD("A445", dcpep_create_default_fb),
 	IOMFB_METHOD("A449", dcpep_enable_disable_video_power_savings),
@@ -31,6 +32,7 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A466", dcpep_flush_supports_power),
 	IOMFB_METHOD("A467", iomfbep_abort_swaps_dcp),
 	IOMFB_METHOD("A472", dcpep_set_power_state),
+	IOMFB_METHOD("A500", dcpep_s2r_link_sleep),
 };
 
 #define DCP_FW v13_3

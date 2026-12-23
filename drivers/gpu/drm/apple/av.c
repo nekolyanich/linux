@@ -11,6 +11,8 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
+#include <drm/drm_eld.h>
+
 #include "audio.h"
 #include "afk.h"
 #include "av.h"
@@ -119,10 +121,23 @@ static void av_audiosrv_teardown(struct apple_epic_service *service)
 	up_write(&asrv->srv_rwsem);
 
 	asrv->plugged = false;
+	/* nothing is open any more: a re-announced service must be opened afresh */
+	asrv->is_open = false;
 	if (asrv->audio_dev)
 		dcpaud_disconnect(asrv->audio_dev);
 
 	mutex_unlock(&asrv->plug_lock);
+
+	/*
+	 * Torn down by the firmware on its own (it restarted its AV interfaces),
+	 * not as a side effect of our close, which still waits for its reply
+	 * and disables the service itself: disable it here so its AFK slot can
+	 * be reused.
+	 */
+	scoped_guard(spinlock_irqsave, &service->lock) {
+		if (bitmap_empty(service->cmd_map, MAX_PENDING_CMDS))
+			service->enabled = false;
+	}
 }
 
 int dcp_audiosrv_prepare(struct device *dev, struct dcp_sound_cookie *cookie)
@@ -132,6 +147,11 @@ int dcp_audiosrv_prepare(struct device *dev, struct dcp_sound_cookie *cookie)
 	int ret;
 
 	down_write(&asrv->srv_rwsem);
+	if (!asrv->srv) {
+		/* the firmware tore the service down (display gone, AV restart) */
+		up_write(&asrv->srv_rwsem);
+		return -ENODEV;
+	}
 	ret = afk_service_call(asrv->srv, 0, asrv->cmds.prepare, cookie,
 			       sizeof(*cookie), 64 - sizeof(*cookie), NULL, 0,
 			       64);
@@ -147,6 +167,11 @@ int dcp_audiosrv_startlink(struct device *dev, struct dcp_sound_cookie *cookie)
 	int ret;
 
 	down_write(&asrv->srv_rwsem);
+	if (!asrv->srv) {
+		/* the firmware tore the service down (display gone, AV restart) */
+		up_write(&asrv->srv_rwsem);
+		return -ENODEV;
+	}
 	ret = afk_service_call(asrv->srv, 0, asrv->cmds.start_link, cookie,
 			       sizeof(*cookie), 64 - sizeof(*cookie), NULL, 0,
 			       64);
@@ -162,6 +187,11 @@ int dcp_audiosrv_stoplink(struct device *dev)
 	int ret;
 
 	down_write(&asrv->srv_rwsem);
+	if (!asrv->srv) {
+		/* the firmware tore the service down (display gone, AV restart) */
+		up_write(&asrv->srv_rwsem);
+		return -ENODEV;
+	}
 	ret = afk_service_call(asrv->srv, 0, asrv->cmds.stop_link, NULL, 0, 64,
 			       NULL, 0, 64);
 	up_write(&asrv->srv_rwsem);
@@ -176,6 +206,11 @@ int dcp_audiosrv_unprepare(struct device *dev)
 	int ret;
 
 	down_write(&asrv->srv_rwsem);
+	if (!asrv->srv) {
+		/* the firmware tore the service down (display gone, AV restart) */
+		up_write(&asrv->srv_rwsem);
+		return -ENODEV;
+	}
 	ret = afk_service_call(asrv->srv, 0, asrv->cmds.unprepare, NULL, 0, 64,
 			       NULL, 0, 64);
 	up_write(&asrv->srv_rwsem);
@@ -199,7 +234,7 @@ dcp_audiosrv_osobject_call(struct apple_epic_service *service, u16 group,
 	void *bfr;
 	int ret;
 
-	bfr = kzalloc(bfr_len, GFP_KERNEL);
+	bfr = kvzalloc(bfr_len, GFP_KERNEL);
 	if (!bfr)
 		return -ENOMEM;
 
@@ -208,7 +243,7 @@ dcp_audiosrv_osobject_call(struct apple_epic_service *service, u16 group,
 	ret = afk_service_call(service, group, command, hdr, sizeof(*hdr), output_maxsize,
 			       bfr, sizeof(*hdr) + output_maxsize, 0);
 	if (ret)
-		return ret;
+		goto out;
 
 	if (output)
 		memcpy(output, bfr + sizeof(*hdr), output_maxsize);
@@ -216,19 +251,25 @@ dcp_audiosrv_osobject_call(struct apple_epic_service *service, u16 group,
 	if (output_size)
 		*output_size = le64_to_cpu(hdr->used_size);
 
-	return 0;
+out:
+	kvfree(bfr);
+	return ret;
 }
 
 int dcp_audiosrv_get_elements(struct device *dev, void *elements, size_t maxsize)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	struct audiosrv_data *asrv = dcp->audiosrv;
-	size_t size;
+	size_t size = 0;
 	int ret;
 
 	down_write(&asrv->srv_rwsem);
-	ret = dcp_audiosrv_osobject_call(asrv->srv, 1, asrv->cmds.get_elements,
-					 elements, maxsize, &size);
+	if (asrv->srv)
+		ret = dcp_audiosrv_osobject_call(asrv->srv, 1,
+						 asrv->cmds.get_elements,
+						 elements, maxsize, &size);
+	else
+		ret = -ENODEV;
 	up_write(&asrv->srv_rwsem);
 
 	if (ret && asrv->warned_get_elements) {
@@ -238,6 +279,19 @@ int dcp_audiosrv_get_elements(struct device *dev, void *elements, size_t maxsize
 		dev_dbg(dev, "audiosrv: got %zd bytes worth of elements\n", size);
 	}
 
+	/*
+	 * DCP answers with nothing, not with an error, when the elements do
+	 * not fit: say so when the sink announces audio in its ELD.
+	 */
+	if (!ret && !size) {
+		u8 eld[MAX_ELD_BYTES];
+
+		if (dcp_get_eld(dev, eld, sizeof(eld)) > 0)
+			dev_warn_ratelimited(dev,
+				"audiosrv: no audio elements from DCP for a sink with an ELD (more than %zu bytes?)\n",
+				maxsize);
+	}
+
 	return ret;
 }
 
@@ -245,13 +299,16 @@ int dcp_audiosrv_get_product_attrs(struct device *dev, void *attrs, size_t maxsi
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 	struct audiosrv_data *asrv = dcp->audiosrv;
-	size_t size;
+	size_t size = 0;
 	int ret;
 
 	down_write(&asrv->srv_rwsem);
-	ret = dcp_audiosrv_osobject_call(asrv->srv, 1,
-					 asrv->cmds.get_product_attrs, attrs,
-					 maxsize, &size);
+	if (asrv->srv)
+		ret = dcp_audiosrv_osobject_call(asrv->srv, 1,
+						 asrv->cmds.get_product_attrs,
+						 attrs, maxsize, &size);
+	else
+		ret = -ENODEV;
 	up_write(&asrv->srv_rwsem);
 
 	if (ret && asrv->warned_get_product_attrs) {
@@ -292,14 +349,15 @@ static const struct apple_epic_service_ops avep_ops[] = {
 
 void av_service_connect(struct apple_dcp *dcp)
 {
-	struct apple_epic_service *service;
+	struct apple_epic_service *service __free(afk_service_put) = NULL;
 	struct audiosrv_data *asrv = dcp->audiosrv;
 	int ret;
 
+	/* pinned: the open below runs without srv_rwsem */
 	scoped_guard(rwsem_write, &asrv->srv_rwsem) {
-		if (!asrv->srv)
+		service = afk_service_get(asrv->srv);
+		if (!service)
 			return;
-		service = asrv->srv;
 	}
 
 	/* open AV audio service */
@@ -323,14 +381,15 @@ void av_service_connect(struct apple_dcp *dcp)
 
 void av_service_disconnect(struct apple_dcp *dcp)
 {
-	struct apple_epic_service *service;
+	struct apple_epic_service *service __free(afk_service_put) = NULL;
 	struct audiosrv_data *asrv = dcp->audiosrv;
 	int ret;
 
 	scoped_guard(rwsem_write, &asrv->srv_rwsem) {
-		if (!asrv->srv)
+		/* pinned: the close below runs without srv_rwsem */
+		service = afk_service_get(asrv->srv);
+		if (!service)
 			return;
-		service = asrv->srv;
 	}
 
 	/* close AV audio service */
@@ -353,6 +412,20 @@ void av_service_disconnect(struct apple_dcp *dcp)
 	if (service->torndown)
 		service->enabled = false;
 	asrv->is_open = false;
+}
+
+/* DRM read the sink's EDID: let the audio card announce the new ELD */
+void av_eld_changed(struct apple_dcp *dcp)
+{
+	struct audiosrv_data *asrv = dcp->audiosrv;
+
+	if (!asrv)
+		return;
+
+	mutex_lock(&asrv->plug_lock);
+	if (asrv->audio_dev)
+		dcpaud_eld_changed(asrv->audio_dev);
+	mutex_unlock(&asrv->plug_lock);
 }
 
 static void av_work_service_start(struct work_struct *work)

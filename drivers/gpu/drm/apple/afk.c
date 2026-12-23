@@ -53,6 +53,16 @@ static void afk_send(struct apple_dcp_afkep *ep, u64 message)
 	dcp_send_message(ep->dcp, ep->endpoint, message);
 }
 
+/*
+ * Bench (native5, note 77 §14.48): a bare ring-endpoint queue op. 0xa4 stops a started queue
+ * and 0xa3 starts it again (aurora's aop_queue_stop); macOS sends 0xa4 to the DCP's queues
+ * between its AP and IOP idle requests.
+ */
+void afk_bench_queue_op(struct apple_dcp_afkep *ep, u16 op)
+{
+	afk_send(ep, FIELD_PREP(RBEP_TYPE, op));
+}
+
 struct apple_dcp_afkep *afk_init(struct apple_dcp *dcp, u32 endpoint,
 				 const struct apple_epic_service_ops *ops)
 {
@@ -238,12 +248,50 @@ static struct apple_epic_service *afk_epic_find_service(struct apple_dcp_afkep *
     return NULL;
 }
 
+/*
+ * DCP announces a service again on a fresh channel each time a display
+ * reconnects; it never reuses the old channel. Reuse the slot of a
+ * service that was torn down and disabled and has no command pending,
+ * otherwise repeated reconnects fill the table and later services, such
+ * as the one EDID is read through, cannot be registered.
+ */
+static int afk_alloc_service_slot(struct apple_dcp_afkep *ep)
+{
+	struct apple_epic_service *service;
+	unsigned long flags;
+	bool idle;
+	u32 i;
+
+	for (i = 0; i < ep->num_channels; i++) {
+		service = &ep->services[i];
+		if (service->enabled || !service->torndown)
+			continue;
+		spin_lock_irqsave(&service->lock, flags);
+		idle = bitmap_empty(service->cmd_map, MAX_PENDING_CMDS) &&
+		       !service->users;
+		spin_unlock_irqrestore(&service->lock, flags);
+		if (idle) {
+			dev_dbg(ep->dcp->dev,
+				"AFK[ep:%02x]: reusing slot %u of torn-down channel %u\n",
+				ep->endpoint, i, service->channel);
+			return i;
+		}
+	}
+
+	if (ep->num_channels >= AFK_MAX_CHANNEL)
+		return -ENOSPC;
+
+	spin_lock_init(&ep->services[ep->num_channels].lock);
+	return ep->num_channels++;
+}
+
 static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 				 u8 *payload, size_t payload_size)
 {
 	char name[32];
 	s64 epic_unit = -1;
 	u32 ch_idx;
+	int slot;
 	const char *service_name = name;
 	const char *epic_name = NULL, *epic_class = NULL;
 	const struct apple_epic_service_ops *ops;
@@ -256,12 +304,6 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (payload_size < sizeof(name)) {
 		dev_err(ep->dcp->dev, "AFK[ep:%02x]: payload too small: %lx\n",
 			ep->endpoint, payload_size);
-		return;
-	}
-
-	if (ep->num_channels >= AFK_MAX_CHANNEL) {
-		dev_err(ep->dcp->dev, "AFK[ep:%02x]: too many enabled services!\n",
-			ep->endpoint);
 		return;
 	}
 
@@ -305,8 +347,13 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		goto free;
 	}
 
-	ch_idx = ep->num_channels++;
-	spin_lock_init(&ep->services[ch_idx].lock);
+	slot = afk_alloc_service_slot(ep);
+	if (slot < 0) {
+		dev_err(ep->dcp->dev, "AFK[ep:%02x]: too many enabled services!\n",
+			ep->endpoint);
+		goto free;
+	}
+	ch_idx = slot;
 	ep->services[ch_idx].enabled = true;
 	ep->services[ch_idx].torndown = false;
 	ep->services[ch_idx].ops = ops;
@@ -337,6 +384,8 @@ static void afk_recv_handle_teardown(struct apple_dcp_afkep *ep, u32 channel)
 		return;
 	}
 
+	dev_dbg(ep->dcp->dev, "AFK[ep:%02x]: teardown of %s on channel %u\n",
+		ep->endpoint, service->ops->name, channel);
 	afk_remove_service_debugfs(service);
 
 	// TODO: think through what locking is necessary
@@ -354,6 +403,22 @@ static void afk_recv_handle_teardown(struct apple_dcp_afkep *ep, u32 channel)
 		ops->teardown(service);
 }
 
+/*
+ * With service->lock held. Teardown leaves a service enabled while one of
+ * its commands still waits for a reply (DCP tears the AV interfaces down
+ * with the reply to a refused prepare or to our close); once its last
+ * command is done, disable it so afk_alloc_service_slot() can reuse the
+ * slot. Without this every refusal leaked a slot of the AV endpoint until
+ * "too many enabled services" left the next sink without audio.
+ */
+static void afk_release_cmd_locked(struct apple_epic_service *service, int idx)
+{
+	bitmap_release_region(service->cmd_map, idx, 0);
+	if (service->torndown &&
+	    bitmap_empty(service->cmd_map, MAX_PENDING_CMDS))
+		service->enabled = false;
+}
+
 static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 				  u16 tag, void *payload, size_t payload_size)
 {
@@ -361,6 +426,7 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 	struct apple_epic_service *service;
 	unsigned long flags;
 	u8 idx = tag & 0xff;
+	bool short_reply;
 	void *rxbuf, *txbuf;
 	dma_addr_t rxbuf_dma, txbuf_dma;
 	size_t rxlen, txlen;
@@ -372,12 +438,16 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 		return;
 	}
 
-	if (payload_size < sizeof(*cmd)) {
+	/*
+	 * Seen with the reply to a close that DCP sent after tearing the
+	 * service down. Still complete the command, with an error, so its
+	 * caller does not wait it out and its slot is freed.
+	 */
+	short_reply = payload_size < sizeof(*cmd);
+	if (short_reply)
 		dev_err(ep->dcp->dev,
 			"AFK[ep:%02x]: command reply on channel %d too small: %ld\n",
 			ep->endpoint, channel, payload_size);
-		return;
-	}
 
 	if (idx >= MAX_PENDING_CMDS) {
 		dev_err(ep->dcp->dev,
@@ -404,7 +474,7 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 	}
 
 	service->cmds[idx].done = true;
-	service->cmds[idx].retcode = le32_to_cpu(cmd->retcode);
+	service->cmds[idx].retcode = short_reply ? ~0U : le32_to_cpu(cmd->retcode);
 	if (service->cmds[idx].free_on_ack) {
 		/* defer freeing until we're no longer in atomic context */
 		rxbuf = service->cmds[idx].rxbuf;
@@ -413,7 +483,7 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 		txlen = service->cmds[idx].txlen;
 		rxbuf_dma = service->cmds[idx].rxbuf_dma;
 		txbuf_dma = service->cmds[idx].txbuf_dma;
-		bitmap_release_region(service->cmd_map, idx, 0);
+		afk_release_cmd_locked(service, idx);
 	} else {
 		rxbuf = txbuf = NULL;
 		rxlen = txlen = 0;
@@ -429,14 +499,12 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 		dma_free_coherent(ep->dcp->dev, txlen, txbuf, txbuf_dma);
 }
 
+/* A call from DCP: one word ahead of the call header AP sends. */
 struct epic_std_service_ap_call {
 	__le32 unk0;
-	__le32 unk1;
-	__le32 type;
-	__le32 len;
-	__le32 magic;
-	u8 _unk[48];
+	struct epic_service_call call;
 } __attribute__((packed));
+static_assert(sizeof(struct epic_std_service_ap_call) == 68);
 
 static void afk_recv_handle_std_service(struct apple_dcp_afkep *ep, u32 channel,
 					u32 type, struct epic_hdr *ehdr,
@@ -461,25 +529,51 @@ static void afk_recv_handle_std_service(struct apple_dcp_afkep *ep, u32 channel,
 	if (type == EPIC_TYPE_NOTIFY && eshdr->category == EPIC_CAT_NOTIFY) {
 		struct epic_std_service_ap_call *call = payload;
 		size_t call_size;
+		u32 command;
 		void *reply;
+		u16 group;
 		int ret;
 
 		if (payload_size < sizeof(*call))
 			return;
 
-		call_size = le32_to_cpu(call->len);
+		call_size = le32_to_cpu(call->call.data_len);
 		if (payload_size < sizeof(*call) + call_size)
 			return;
 
-		if (!service->ops->call)
+		group = le16_to_cpu(call->call.group);
+		command = le32_to_cpu(call->call.command);
+
+		/*
+		 * Command numbers are per group: a group-less .call handler
+		 * would take another group's call for a group 0 one. Without
+		 * call_v2 there is no handler for it, and AFK cannot guess a
+		 * reply, so it gets none, as a call without any handler.
+		 */
+		if (!service->ops->call_v2 && (group || !service->ops->call)) {
+			if (group)
+				dev_warn_ratelimited(ep->dcp->dev,
+						     "AFK[ep:%02x]: %s (chan:%u) apcall %u:%u has no handler, sending NO reply\n",
+						     ep->endpoint, service->ops->name,
+						     channel, group, command);
 			return;
+		}
 		reply = kzalloc(payload_size, GFP_KERNEL);
 		if (!reply)
 			return;
 
-		ret = service->ops->call(service, le32_to_cpu(call->type),
-					 payload + sizeof(*call), call_size,
-					 reply + sizeof(*call), call_size);
+		if (service->ops->call_v2)
+			ret = service->ops->call_v2(service, group, command,
+						    payload + sizeof(*call),
+						    call_size,
+						    reply + sizeof(*call),
+						    call_size);
+		else
+			ret = service->ops->call(service, command,
+						 payload + sizeof(*call),
+						 call_size,
+						 reply + sizeof(*call),
+						 call_size);
 		if (ret) {
 			kfree(reply);
 			return;
@@ -925,6 +1019,11 @@ int afk_send_command(struct apple_epic_service *service, u8 type,
 	cmd.txlen = cpu_to_le32(payload_len);
 
 	spin_lock_irqsave(&service->lock, flags);
+	/* disabled after a teardown: its slot may already be someone else's */
+	if (!service->enabled) {
+		ret = -ENODEV;
+		goto err_unlock;
+	}
 	idx = bitmap_find_free_region(service->cmd_map, MAX_PENDING_CMDS, 0);
 	if (idx < 0) {
 		ret = -ENOSPC;
@@ -982,7 +1081,7 @@ int afk_send_command(struct apple_epic_service *service, u8 type,
 
 err_free_cmd:
 	spin_lock_irqsave(&service->lock, flags);
-	bitmap_release_region(service->cmd_map, idx, 0);
+	afk_release_cmd_locked(service, idx);
 err_unlock:
 	spin_unlock_irqrestore(&service->lock, flags);
 	dma_free_coherent(ep->dcp->dev, payload_len, txbuf, txbuf_dma);
@@ -1003,7 +1102,7 @@ int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 	u32 retcode;
 	u32 retlen;
 
-	bfr = kzalloc(bfr_len, GFP_KERNEL);
+	bfr = kvzalloc(bfr_len, GFP_KERNEL);
 	if (!bfr)
 		return -ENOMEM;
 
@@ -1022,6 +1121,10 @@ int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 	if (ret)
 		goto out;
 	if (retcode) {
+		dev_dbg(service->ep->dcp->dev,
+			"AFK[ep:%02x]: %s call %u:%u returned 0x%x\n",
+			service->ep->endpoint, service->ops->name, group,
+			command, retcode);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1041,7 +1144,7 @@ int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 	}
 
 out:
-	kfree(bfr);
+	kvfree(bfr);
 	return ret;
 }
 

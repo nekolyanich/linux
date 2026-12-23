@@ -14,23 +14,28 @@
 #include <linux/component.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
+#include <linux/of.h>
 #include <linux/of_dma.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <sound/dmaengine_pcm.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/initval.h>
+#include <sound/control.h>
 #include <sound/jack.h>
+#include <drm/drm_eld.h>
 
 #include "av.h"
 #include "dcp.h"
 #include "audio.h"
 #include "parser.h"
 
-#define DCPAUD_ELEMENTS_MAXSIZE		16384
+/* as macOS 13 asks for; DCP answers with nothing when they do not fit */
+#define DCPAUD_ELEMENTS_MAXSIZE		SZ_256K
 #define DCPAUD_PRODUCTATTRS_MAXSIZE	1024
 
 struct dcp_audio {
@@ -43,6 +48,8 @@ struct dcp_audio {
 	struct snd_jack *jack;
 	struct snd_pcm_substream *substream;
 	unsigned int open_cookie;
+	/* Suspended for a system sleep and kept when its sink went, see dcpaud_take_kept() */
+	bool kept;
 
 	struct mutex data_lock;
 	bool dcp_connected; /// dcp status keep for delayed initialization
@@ -51,11 +58,36 @@ struct dcp_audio {
 
 	struct snd_pcm_chmap_elem selected_chmap;
 	struct dcp_sound_cookie selected_cookie;
+	/* the stream holds a runtime PM reference, put in sync_stop */
+	bool pm_held;
 	void *elements;
 	void *productattrs;
 
 	struct snd_pcm_chmap *chmap_info;
+
+	/* the sink's ELD as last announced through the "ELD" control */
+	struct snd_kcontrol *eld_ctl;
+	u8 eld[MAX_ELD_BYTES];
+	int eld_len;
 };
+
+/*
+ * SIO takes one descriptor per period from a pool of 64 that all its channels
+ * share, so a stream with many small periods fails to start with -ENOMEM.
+ * Leave room for both DCPs' streams at once.
+ */
+#define DCPAUD_MAX_PERIODS	16
+
+/*
+ * System sleep with a stream open (aurora 327c774e's legacy part, by function). The ALSA core
+ * suspends an open stream at every system sleep anyway, from the PCM device's own suspend
+ * (sound/core/pcm.c, do_pcm_suspend); its order against this device and the display's sink drop
+ * is not checked on m2pro (rv-dpaudio, batch 14). This switch only moves that suspend earlier,
+ * to this device's .prepare (before any device suspends) and its .suspend. Off by default.
+ */
+static bool sleep_suspend_stream;
+module_param(sleep_suspend_stream, bool, 0444);
+MODULE_PARM_DESC(sleep_suspend_stream, "Suspend an open DP audio stream for system sleep (SIO idle for the sleep)");
 
 static const struct snd_pcm_hardware dcp_pcm_hw = {
 	.info	 = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
@@ -71,7 +103,25 @@ static const struct snd_pcm_hardware dcp_pcm_hw = {
 	.period_bytes_min	= 4096, /* TODO */
 	.period_bytes_max	= SIZE_MAX,
 	.periods_min		= 2,
-	.periods_max		= UINT_MAX,
+	.periods_max		= DCPAUD_MAX_PERIODS,
+};
+
+static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = {
+	.info	 = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
+		   SNDRV_PCM_INFO_INTERLEAVED,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+		   SNDRV_PCM_FMTBIT_S32_LE,
+	.rates			= SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+				  SNDRV_PCM_RATE_48000,
+	.rate_min		= 32000,
+	.rate_max		= 48000,
+	.channels_min		= 2,
+	.channels_max		= 2,
+	.buffer_bytes_max	= SIZE_MAX,
+	.period_bytes_min	= 4096,
+	.period_bytes_max	= SIZE_MAX,
+	.periods_min		= 2,
+	.periods_max		= DCPAUD_MAX_PERIODS,
 };
 
 static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
@@ -120,6 +170,7 @@ static void dcpaud_fill_fmt_sieve(struct snd_pcm_hw_params *params,
 	sieve->nchans = GENMASK(c->max, c->min);
 	sieve->formats = f->bits[0] | ((u64) f->bits[1]) << 32; /* TODO: don't open-code */
 
+	sieve->rates = 0;
 	for (i = 0; i < snd_pcm_known_rates.count; i++) {
 		unsigned int rate = snd_pcm_known_rates.list[i];
 
@@ -247,23 +298,46 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		.flags = SND_DMAENGINE_PCM_DAI_FLAG_PACK,
 	};
 	struct snd_pcm_hardware hw;
+	bool connected;
 	int ret;
 
 	mutex_lock(&dcpaud->data_lock);
 	ret = dcpaud_init_dma(dcpaud);
-	if (ret < 0)
-		return ret;
-
-	if (!dcpaud->connected) {
+	if (ret < 0) {
 		mutex_unlock(&dcpaud->data_lock);
-		return -ENXIO;
+		return ret;
 	}
-	dcpaud->open_cookie = dcpaud->connection_cookie;
+
+	/*
+	 * Open without a sink too, as HDA HDMI does: DCP drops the sink for a
+	 * few seconds while it restarts its AV interfaces, and PipeWire's
+	 * probe then dropped the card's profiles for good. A stream opened
+	 * while the sink is away belongs to its next connection; it starts
+	 * only on a live connection (trigger START).
+	 */
+	connected = dcpaud->connected;
+	dcpaud->open_cookie = dcpaud->connection_cookie + !connected;
 	mutex_unlock(&dcpaud->data_lock);
 
-	ret = dcpaud_read_remote_info(dcpaud);
-	if (ret < 0)
-		return ret;
+	if (connected) {
+		ret = dcpaud_read_remote_info(dcpaud);
+		if (ret < 0) {
+			dev_dbg(dcpaud->dev, "no remote info: %d\n", ret);
+			connected = false;
+		}
+	}
+
+	/*
+	 * Without a sink there are no elements to derive constraints from: offer
+	 * plain stereo, as HDA HDMI does (aurora's dcp_pcm_hw_unplugged). PipeWire
+	 * probes the PCM once as the card appears and drops its UCM profile for
+	 * good if no configuration fits, so a display routed to this DCP later
+	 * had no port. The stream starts only on a live connection (trigger).
+	 */
+	if (!connected) {
+		hw = dcp_pcm_hw_unplugged;
+		goto refine;
+	}
 
 	snd_pcm_hw_rule_add(substream->runtime, 0, SNDRV_PCM_HW_PARAM_FORMAT,
 			    dcpaud_rule_format, dcpaud,
@@ -276,10 +350,11 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_CHANNELS, -1);
 
 	hw = dcp_pcm_hw;
+refine:
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 			  SNDRV_PCM_INFO_INTERLEAVED;
 	hw.periods_min = 2;
-	hw.periods_max = 64; /* same as SIO_NO_DESC_SLOTS */
+	hw.periods_max = DCPAUD_MAX_PERIODS;
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = SIZE_MAX; // TODO dma_get_max_seg_size(dma_dev);
 	hw.buffer_bytes_max = SIZE_MAX;
@@ -297,6 +372,7 @@ static int dcp_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	dcpaud->selected_chmap.channels = 0;
+	WRITE_ONCE(dcpaud->kept, false);
 
 	return snd_dmaengine_pcm_close(substream);
 }
@@ -311,6 +387,54 @@ static int dcpaud_connection_up(struct dcp_audio *dcpaud)
 	return ret;
 }
 
+/*
+ * A stream suspended for a system sleep is kept when the display drops its sink for the sleep
+ * (dcpaud_report_hotplug()), and goes on with the sink connected after the wake (aurora 327c774e,
+ * by function on our cookies). Live on every sleep, with or without sleep_suspend_stream: the
+ * ALSA core suspends open streams itself (rv-dpaudio, batch 14: accepted as the fix for the
+ * DISCONNECTED stream after a wake). Its next hw_params or prepare reads that sink's elements and
+ * takes its connection; a prepare (userspace recovering the suspended stream) selects the
+ * stream's element anew from its parameters. Without a sink, or with one that does not take the
+ * stream's format, the stream fails and userspace opens a new one: a prepare before the sink is
+ * back gets -ENXIO, and PipeWire reopens. The connection cookie is read here and stored after
+ * the elements are read, outside the lock: a sink drop in between leaves the stream on the old
+ * cookie, which the next START refuses (-ENXIO).
+ */
+static int dcpaud_take_kept(struct dcp_audio *dcpaud, struct snd_pcm_runtime *runtime)
+{
+	struct snd_pcm_hw_params params = { };
+	struct snd_interval *i;
+	unsigned int cookie;
+	int ret;
+
+	if (!READ_ONCE(dcpaud->kept))
+		return 0;
+	scoped_guard(mutex, &dcpaud->data_lock) {
+		if (!dcpaud->connected)
+			return -ENXIO;
+		cookie = dcpaud->connection_cookie;
+	}
+	ret = dcpaud_read_remote_info(dcpaud);
+	if (ret < 0)
+		return ret;
+	if (runtime) {
+		snd_mask_set_format(hw_param_mask(&params, SNDRV_PCM_HW_PARAM_FORMAT),
+				    runtime->format);
+		i = hw_param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS);
+		i->min = i->max = runtime->channels;
+		i = hw_param_interval(&params, SNDRV_PCM_HW_PARAM_RATE);
+		i->min = i->max = runtime->rate;
+		ret = dcpaud_select_cookie(dcpaud, &params);
+		if (ret <= 0)
+			return ret ? ret : -EINVAL;
+	}
+	scoped_guard(mutex, &dcpaud->data_lock)
+		dcpaud->open_cookie = cookie;
+	WRITE_ONCE(dcpaud->kept, false);
+	dev_dbg(dcpaud->dev, "suspended stream goes on with the sink connected now\n");
+	return 0;
+}
+
 static int dcp_pcm_hw_params(struct snd_pcm_substream *substream,
 			     struct snd_pcm_hw_params *params)
 {
@@ -319,14 +443,18 @@ static int dcp_pcm_hw_params(struct snd_pcm_substream *substream,
 	struct dma_chan *chan = snd_dmaengine_pcm_get_chan(substream);
 	int ret;
 
-	if (!dcpaud_connection_up(dcpaud))
-		return -ENXIO;
-
-	ret = dcpaud_select_cookie(dcpaud, params);
-	if (ret < 0)
+	ret = dcpaud_take_kept(dcpaud, NULL);
+	if (ret)
 		return ret;
-	if (!ret)
-		return -EINVAL;
+
+	/* without the sink nothing to pick the element from (see open) */
+	if (dcpaud_connection_up(dcpaud)) {
+		ret = dcpaud_select_cookie(dcpaud, params);
+		if (ret < 0)
+			return ret;
+		if (!ret)
+			return -EINVAL;
+	}
 
 	memset(&slave_config, 0, sizeof(slave_config));
 	ret = snd_hwparams_to_dma_slave_config(substream, params, &slave_config);
@@ -359,9 +487,15 @@ static int dcp_pcm_hw_free(struct snd_pcm_substream *substream)
 static int dcp_pcm_prepare(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	int ret;
 
+	ret = dcpaud_take_kept(dcpaud, substream->runtime);
+	if (ret)
+		return ret;
+
+	/* without the sink there is nothing to prepare (see open) */
 	if (!dcpaud_connection_up(dcpaud))
-		return -ENXIO;
+		return 0;
 
 	return dcp_audiosrv_prepare(dcpaud->dcp_dev,
 				    &dcpaud->selected_cookie);
@@ -378,7 +512,14 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 		if (!dcpaud_connection_up(dcpaud))
 			return -ENXIO;
 
-		WARN_ON(pm_runtime_get_sync(dcpaud->dev) < 0);
+		/*
+		 * A failed START is undone with a STOP and then sync_stop, which
+		 * puts the reference, whether or not START got it.
+		 */
+		if (!dcpaud->pm_held) {
+			WARN_ON(pm_runtime_get_sync(dcpaud->dev) < 0);
+			dcpaud->pm_held = true;
+		}
 		ret = dcp_audiosrv_startlink(dcpaud->dcp_dev,
 					     &dcpaud->selected_cookie);
 		if (ret < 0)
@@ -393,7 +534,14 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 		return -EINVAL;
 	}
 
-	ret = snd_dmaengine_pcm_trigger(substream, cmd);
+	/*
+	 * A suspended stream's DMA ends, as on STOP: a paused SIO channel stays busy, and the SIO
+	 * firmware stops in the sleep. SUSPEND comes from snd_pcm_suspend_all() at every system
+	 * sleep (the ALSA core's, or sleep_suspend_stream's earlier one). With no PAUSE in the
+	 * PCM's info, dmaengine terminated the DMA on SUSPEND before this too.
+	 */
+	ret = snd_dmaengine_pcm_trigger(substream, cmd == SNDRV_PCM_TRIGGER_SUSPEND ?
+					SNDRV_PCM_TRIGGER_STOP : cmd);
 	if (ret < 0)
 		return ret;
 
@@ -404,12 +552,39 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		/* the runtime PM reference goes in sync_stop */
 		ret = dcp_audiosrv_stoplink(dcpaud->dcp_dev);
-		pm_runtime_mark_last_busy(dcpaud->dev);
-		__pm_runtime_put_autosuspend(dcpaud->dev);
 		if (ret < 0)
 			return ret;
 		break;
+	}
+
+	return 0;
+}
+
+/*
+ * After a STOP or SUSPEND, outside the stream lock. The DMA terminate is
+ * asynchronous: putting the runtime PM reference in trigger STOP powered
+ * the DPA's domain (ps_dpa*) down while SIO still ran DMA towards it, and
+ * SIO crashed ("Shim DMA unavailable", the TERMINATE timing out after
+ * it). Wait for the terminate first.
+ */
+static int dcp_pcm_sync_stop(struct snd_pcm_substream *substream)
+{
+	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	bool held;
+
+	snd_dmaengine_pcm_sync_stop(substream);
+
+	/* START sets it under the stream lock */
+	snd_pcm_stream_lock_irq(substream);
+	held = dcpaud->pm_held;
+	dcpaud->pm_held = false;
+	snd_pcm_stream_unlock_irq(substream);
+
+	if (held) {
+		pm_runtime_mark_last_busy(dcpaud->dev);
+		__pm_runtime_put_autosuspend(dcpaud->dev);
 	}
 
 	return 0;
@@ -422,6 +597,7 @@ struct snd_pcm_ops dcp_playback_ops = {
 	.hw_free = dcp_pcm_hw_free,
 	.prepare = dcp_pcm_prepare,
 	.trigger = dcp_pcm_trigger,
+	.sync_stop = dcp_pcm_sync_stop,
 	.pointer = snd_dmaengine_pcm_pointer,
 };
 
@@ -485,6 +661,90 @@ static int dcpaud_create_pcm(struct dcp_audio *dcpaud)
 	return 0;
 }
 
+/* reread the sink's ELD and tell userspace if it changed */
+static void dcpaud_update_eld(struct dcp_audio *dcpaud)
+{
+	u8 eld[MAX_ELD_BYTES];
+	int len = 0;
+	bool changed;
+
+	if (!dcpaud->eld_ctl)
+		return;
+	if (dcpaud->connected)
+		len = dcp_get_eld(dcpaud->dcp_dev, eld, sizeof(eld));
+
+	mutex_lock(&dcpaud->data_lock);
+	changed = len != dcpaud->eld_len || memcmp(eld, dcpaud->eld, len);
+	if (changed) {
+		memcpy(dcpaud->eld, eld, len);
+		dcpaud->eld_len = len;
+	}
+	mutex_unlock(&dcpaud->data_lock);
+
+	if (changed)
+		snd_ctl_notify(dcpaud->card, SNDRV_CTL_EVENT_MASK_VALUE |
+			       SNDRV_CTL_EVENT_MASK_INFO, &dcpaud->eld_ctl->id);
+}
+
+/* the DCP side has a new ELD for the current sink (its EDID was read) */
+void dcpaud_eld_changed(struct platform_device *pdev)
+{
+	dcpaud_update_eld(platform_get_drvdata(pdev));
+}
+
+static int dcpaud_eld_info(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_info *uinfo)
+{
+	struct dcp_audio *dcpaud = snd_kcontrol_chip(kcontrol);
+
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	mutex_lock(&dcpaud->data_lock);
+	uinfo->count = dcpaud->eld_len;
+	mutex_unlock(&dcpaud->data_lock);
+
+	return 0;
+}
+
+static int dcpaud_eld_get(struct snd_kcontrol *kcontrol,
+			  struct snd_ctl_elem_value *ucontrol)
+{
+	struct dcp_audio *dcpaud = snd_kcontrol_chip(kcontrol);
+
+	mutex_lock(&dcpaud->data_lock);
+	memset(ucontrol->value.bytes.data, 0, sizeof(ucontrol->value.bytes.data));
+	memcpy(ucontrol->value.bytes.data, dcpaud->eld, dcpaud->eld_len);
+	mutex_unlock(&dcpaud->data_lock);
+
+	return 0;
+}
+
+static const struct snd_kcontrol_new dcpaud_eld_ctl = {
+	.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+	.iface = SNDRV_CTL_ELEM_IFACE_PCM,
+	.name = "ELD",
+	.info = dcpaud_eld_info,
+	.get = dcpaud_eld_get,
+};
+
+static int dcpaud_create_eld_ctl(struct dcp_audio *dcpaud)
+{
+	struct snd_kcontrol *kctl;
+	int ret;
+
+	kctl = snd_ctl_new1(&dcpaud_eld_ctl, dcpaud);
+	if (!kctl)
+		return -ENOMEM;
+	/* the playback PCM's device number, as HDMI codecs do */
+	kctl->id.device = 0;
+
+	ret = snd_ctl_add(dcpaud->card, kctl);
+	if (ret)
+		return ret;
+
+	dcpaud->eld_ctl = kctl;
+	return 0;
+}
+
 /* expects to be called with data_lock locked and unlocks it */
 static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected)
 {
@@ -501,10 +761,19 @@ static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected)
 	mutex_unlock(&dcpaud->data_lock);
 
 	snd_jack_report(dcpaud->jack, connected ? SND_JACK_AVOUT : 0);
+	dcpaud_update_eld(dcpaud);
 
 	if (!connected) {
 		snd_pcm_stream_lock(substream);
-		if (substream->runtime)
+		/*
+		 * One suspended for a system sleep is kept: the display drops its sink for the
+		 * sleep, and the stream goes on with the sink connected after the wake, see
+		 * dcpaud_take_kept(). The ALSA core suspends open streams at every sleep, so this
+		 * is live by default, provided its suspend runs before the sink drop.
+		 */
+		if (substream->runtime && substream->runtime->state == SNDRV_PCM_STATE_SUSPENDED)
+			WRITE_ONCE(dcpaud->kept, true);
+		else if (substream->runtime)
 			snd_pcm_stop(substream, SNDRV_PCM_STATE_DISCONNECTED);
 		snd_pcm_stream_unlock(substream);
 	}
@@ -514,17 +783,30 @@ static int dcpaud_create_jack(struct dcp_audio *dcpaud)
 {
 	struct snd_card *card = dcpaud->card;
 
-	return snd_jack_new(card, "HDMI/DP", SND_JACK_AVOUT,
+	/* "HDMI/DP,pcm=N", the name alsa-ucm and PipeWire look for */
+	return snd_jack_new(card, "HDMI/DP,pcm=0", SND_JACK_AVOUT,
 			    &dcpaud->jack, true, false);
 }
 
 static void dcpaud_set_card_names(struct dcp_audio *dcpaud)
 {
 	struct snd_card *card = dcpaud->card;
+	int id = of_alias_get_id(dcpaud->dcp_dev->of_node, "dcpext");
 
 	strscpy(card->driver, "apple_dcp", sizeof(card->driver));
-	strscpy(card->longname, "Apple DisplayPort", sizeof(card->longname));
-	strscpy(card->shortname, "Apple DisplayPort", sizeof(card->shortname));
+	/*
+	 * One card per DCP, and the display switch moves sinks between them: name
+	 * each after its DCP, in the short name too, which is what sound servers
+	 * show next to the output.
+	 */
+	if (id >= 0) {
+		snprintf(card->shortname, sizeof(card->shortname), "Apple dcpext%d", id);
+		snprintf(card->longname, sizeof(card->longname),
+			 "Apple DisplayPort (dcpext%d)", id);
+	} else {
+		strscpy(card->shortname, "Apple DisplayPort", sizeof(card->shortname));
+		strscpy(card->longname, "Apple DisplayPort", sizeof(card->longname));
+	}
 }
 
 #ifdef CONFIG_SND_DEBUG
@@ -567,6 +849,10 @@ static int dcpaud_init_snd_card(struct dcp_audio *dcpaud)
 		goto err_free_card;
 
 	ret = dcpaud_create_jack(dcpaud);
+	if (ret)
+		goto err_free_card;
+
+	ret = dcpaud_create_eld_ctl(dcpaud);
 	if (ret)
 		goto err_free_card;
 
@@ -696,18 +982,27 @@ static const struct component_ops dcpaud_comp_ops = {
 	.unbind	= dcpaud_comp_unbind,
 };
 
+static void dcpaud_free_elements(void *elements)
+{
+	kvfree(elements);
+}
+
 static int dcpaud_probe(struct platform_device *pdev)
 {
 	struct dcp_audio *dcpaud;
+	int ret;
 
 	dcpaud = devm_kzalloc(&pdev->dev, sizeof(*dcpaud), GFP_KERNEL);
 	if (!dcpaud)
 		return -ENOMEM;
 
-	dcpaud->elements = devm_kzalloc(&pdev->dev, DCPAUD_ELEMENTS_MAXSIZE,
-					GFP_KERNEL);
+	dcpaud->elements = kvzalloc(DCPAUD_ELEMENTS_MAXSIZE, GFP_KERNEL);
 	if (!dcpaud->elements)
 		return -ENOMEM;
+	ret = devm_add_action_or_reset(&pdev->dev, dcpaud_free_elements,
+				       dcpaud->elements);
+	if (ret)
+		return ret;
 
 	dcpaud->productattrs = devm_kzalloc(&pdev->dev, DCPAUD_PRODUCTATTRS_MAXSIZE,
 					    GFP_KERNEL);
@@ -746,7 +1041,38 @@ static __maybe_unused int dcpaud_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(dcpaud_pm_ops, dcpaud_suspend, dcpaud_resume, NULL);
+/*
+ * With sleep_suspend_stream, a system sleep suspends an open stream: the PCM core triggers
+ * SUSPEND, which ends its DMA, then sync_stop, which drains it, stops the link and puts the
+ * runtime PM reference (the PM order of bd3ad17e holds). At the sleep's prepare, before any
+ * device suspends, and again at .suspend. The PCM doesn't claim SNDRV_PCM_INFO_RESUME (it never
+ * did here), so userspace prepares the stream again after the wake.
+ */
+static void dcpaud_sleep_quiesce(struct dcp_audio *dcpaud)
+{
+	if (!sleep_suspend_stream || !dcpaud || !dcpaud->substream)
+		return;
+	snd_pcm_suspend_all(dcpaud->substream->pcm);
+}
+
+static __maybe_unused int dcpaud_pm_prepare(struct device *dev)
+{
+	dcpaud_sleep_quiesce(dev_get_drvdata(dev));
+	return 0;
+}
+
+static __maybe_unused int dcpaud_system_suspend(struct device *dev)
+{
+	dcpaud_sleep_quiesce(dev_get_drvdata(dev));
+	return pm_runtime_force_suspend(dev);
+}
+
+/* As DEFINE_RUNTIME_DEV_PM_OPS, with the stream's suspend in front of the force suspend */
+static const struct dev_pm_ops dcpaud_pm_ops = {
+	.prepare = pm_sleep_ptr(dcpaud_pm_prepare),
+	SYSTEM_SLEEP_PM_OPS(dcpaud_system_suspend, pm_runtime_force_resume)
+	RUNTIME_PM_OPS(dcpaud_suspend, dcpaud_resume, NULL)
+};
 
 static const struct of_device_id dcpaud_of_match[] = {
 	{ .compatible = "apple,dpaudio" },

@@ -357,15 +357,56 @@ static int fill_color_mode(struct dcp_color_mode *color,
 	return 0;
 }
 
+/*
+ * An HDR output scans out through a PQ BT.2020 element. Prefer full range
+ * RGB, which needs no conversion, then YCbCr 4:4:4, which the processor
+ * converts the RGB surfaces to; within each, 10 bits per component, which is
+ * what an HDR framebuffer carries. 0: not a PQ element we can drive.
+ */
+static unsigned int pq_mode_rank(const struct color_mode *cmode)
+{
+	unsigned int rank;
+
+	if (cmode->eotf != DCP_EOTF_ST_2084)
+		return 0;
+	if (cmode->pixel_encoding == DCP_COLOR_FORMAT_RGB &&
+	    cmode->colorimetry == DCP_COLORIMETRY_BT2020_RGB &&
+	    cmode->dynamic_range == DCP_COLOR_YCBCR_RANGE_FULL)
+		rank = 3;
+	else if (cmode->pixel_encoding == DCP_COLOR_FORMAT_YCBCR444 &&
+		 cmode->colorimetry == DCP_COLORIMETRY_BT2020_YCC)
+		rank = 1;
+	else
+		return 0;
+	return rank + (cmode->depth == 10);
+}
+
+static void collect_pq_mode(struct dcp_color_mode *pq, unsigned int *best_rank,
+			    struct color_mode *cmode)
+{
+	struct dcp_color_mode cand = { .score = -1 };
+	unsigned int rank = pq_mode_rank(cmode);
+
+	if (!rank || rank < *best_rank || fill_color_mode(&cand, cmode))
+		return;
+	/* a better rank wins over a higher firmware score */
+	if (rank > *best_rank || cand.score > pq->score) {
+		*pq = cand;
+		*best_rank = rank;
+	}
+}
+
 static int parse_color_modes(struct dcp_parse_ctx *handle,
 			     struct dcp_display_mode *out)
 {
+	unsigned int best_pq_rank = 0;
 	struct iterator outer_it;
 	int ret = 0;
 	out->sdr_444.score = -1;
 	out->sdr_rgb.score = -1;
 	out->sdr.score = -1;
 	out->best.score = -1;
+	out->pq.score = -1;
 
 	dcp_parse_foreach_in_array(handle, outer_it) {
 		struct iterator it;
@@ -422,6 +463,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 			fill_color_mode(&out->sdr, &cmode);
 		}
 		fill_color_mode(&out->best, &cmode);
+		collect_pq_mode(&out->pq, &best_pq_rank, &cmode);
 	}
 
 	return 0;
@@ -443,7 +485,7 @@ static u32 calculate_clock(struct dimension *horiz, struct dimension *vert)
 
 static int parse_mode(struct dcp_parse_ctx *handle,
 		      struct dcp_display_mode *out, s64 *score, int width_mm,
-		      int height_mm, unsigned notch_height)
+		      int height_mm, unsigned notch_height, bool internal)
 {
 	int ret = 0;
 	struct iterator it;
@@ -522,20 +564,21 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		return -EINVAL;
 
 	/*
-	* HACK:
-	* Mark the 120 Hz mode on j314/j316 (identified by resolution) as vrr.
-	* We still do not know how to drive VRR but at least seetinng timestamps
-	* in the the swap_surface message to non-zero values drives the display
-	* at 120 fps.
-	*/
-	if (vert.precise_sync_rate >> 16 == 120 &&
-	    ((horiz.active == 3024 && vert.active == 1964) ||
-	     (horiz.active == 3456 && vert.active == 2234)))
+	 * An internal ProMotion panel carries no EDID or DisplayID, so DCP
+	 * reports no adaptive-sync range for it. Assume the ProMotion floor of
+	 * 24 Hz up to whatever rate the mode itself advertises.
+	 */
+	if (internal && vert.precise_sync_rate >> 16 == 120) {
+		out->min_vrr = 24 << 16;
+		out->max_vrr = vert.precise_sync_rate;
 		out->vrr = true;
+	}
 
-	if (min_vrr && max_vrr) {
+	/* Refresh rates are reported by DCP as 16.16 fixed-point Hz. */
+	if (min_vrr && max_vrr > min_vrr) {
 		out->min_vrr = min_vrr;
 		out->max_vrr = max_vrr;
+		out->vrr = true;
 	}
 
 	vert.active -= notch_height;
@@ -575,7 +618,8 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 
 struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 					 unsigned int *count, int width_mm,
-					 int height_mm, unsigned notch_height)
+					 int height_mm, unsigned notch_height,
+					 bool internal)
 {
 	struct iterator it;
 	int ret;
@@ -588,8 +632,8 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 	if (ret)
 		return ERR_PTR(ret);
 
-	/* Start with a worst case allocation */
-	modes = kzalloc_objs(*modes, it.len, GFP_KERNEL);
+	/* Start with a worst case allocation; parse_mode() only sets vrr. */
+	modes = kcalloc(it.len, sizeof(*modes), GFP_KERNEL);
 	*count = 0;
 
 	if (!modes)
@@ -597,7 +641,8 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 
 	for (; it.idx < it.len; ++it.idx) {
 		mode = &modes[*count];
-		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm, notch_height);
+		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm,
+				 notch_height, internal);
 
 		/* Errors for a single mode are recoverable -- just skip it. */
 		if (ret) {

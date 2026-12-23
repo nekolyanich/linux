@@ -27,6 +27,11 @@ macro_rules! new_condvar {
 }
 pub use new_condvar;
 
+/// `TASK_FREEZABLE_UNSAFE` (include/linux/sched.h): `TASK_FREEZABLE`, and with lockdep the bit
+/// that tells the freezer the sleeper may hold locks.
+const TASK_FREEZABLE_UNSAFE: c_int =
+    TASK_FREEZABLE | if cfg!(CONFIG_LOCKDEP) { 0x0000_4000 } else { 0 };
+
 /// A conditional variable.
 ///
 /// Exposes the kernel's [`struct wait_queue_head`] as a condition variable. It allows the caller to
@@ -175,6 +180,54 @@ impl CondVar {
             MAX_SCHEDULE_TIMEOUT,
         );
         crate::current!().signal_pending()
+    }
+
+    /// Releases the lock and waits for a notification in uninterruptible mode.
+    ///
+    /// Atomically releases the given lock (whose ownership is proven by the guard) and puts the
+    /// thread to sleep. It wakes up when notified by [`CondVar::notify_one`] or
+    /// [`CondVar::notify_all`], or when a timeout occurs. Signals do not wake it up, so the
+    /// result is never [`CondVarTimeoutResult::Signal`].
+    #[must_use = "wait_timeout may wake up spuriously, so the caller must check the return value"]
+    pub fn wait_timeout<T: ?Sized, B: Backend>(
+        &self,
+        guard: &mut Guard<'_, T, B>,
+        jiffies: Jiffies,
+    ) -> CondVarTimeoutResult {
+        let jiffies = jiffies.try_into().unwrap_or(MAX_SCHEDULE_TIMEOUT);
+        let res = self.wait_internal(TASK_UNINTERRUPTIBLE, guard, jiffies);
+
+        match res as Jiffies {
+            0 => CondVarTimeoutResult::Timeout,
+            jiffies => CondVarTimeoutResult::Woken { jiffies },
+        }
+    }
+
+    /// Releases the lock and waits for a notification in uninterruptible, freezable mode.
+    ///
+    /// As [`CondVar::wait_timeout`]: signals do not wake it up, so the result is never
+    /// [`CondVarTimeoutResult::Signal`]. But the freezer can freeze the thread where it sleeps,
+    /// so a system suspend doesn't wait for the timeout (an uninterruptible sleep holds the
+    /// freezer up to its end, and the freezer gives up after 20 s). The timeout keeps running
+    /// while frozen; on the thaw the thread goes on with what is left of it, or none.
+    ///
+    /// The thread is frozen with whatever other locks it holds: only for a caller whose held
+    /// locks nothing on the suspend and resume path takes. That is why it sleeps
+    /// `TASK_FREEZABLE_UNSAFE`, as `freezable_schedule_unsafe()` users do: the freezer's lockdep
+    /// check would otherwise warn about those locks.
+    #[must_use = "wait_freezable_timeout may wake up spuriously, so the caller must check the return value"]
+    pub fn wait_freezable_timeout<T: ?Sized, B: Backend>(
+        &self,
+        guard: &mut Guard<'_, T, B>,
+        jiffies: Jiffies,
+    ) -> CondVarTimeoutResult {
+        let jiffies = jiffies.try_into().unwrap_or(MAX_SCHEDULE_TIMEOUT);
+        let res = self.wait_internal(TASK_UNINTERRUPTIBLE | TASK_FREEZABLE_UNSAFE, guard, jiffies);
+
+        match res as Jiffies {
+            0 => CondVarTimeoutResult::Timeout,
+            jiffies => CondVarTimeoutResult::Woken { jiffies },
+        }
     }
 
     /// Releases the lock and waits for a notification in interruptible mode.

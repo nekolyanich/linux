@@ -145,6 +145,8 @@
 #define TPS_SYSTEM_POWER_STATE_S3	0x03
 #define TPS_SYSTEM_POWER_STATE_S4	0x04
 #define TPS_SYSTEM_POWER_STATE_S5	0x05
+/* CD321x: what macOS sets on a port with nothing plugged in */
+#define CD321X_SYSTEM_POWER_STATE_UNPLUGGED	0x02
 
 /* TPS_REG_POWER_STATUS bits (masks shared by TPS_FIELD_GET accessors and FIELD_PREP) */
 #define TPS_POWER_STATUS_CONNECTION_MASK	BIT(0)
@@ -302,10 +304,19 @@ struct tipd_data {
 	int (*apply_patch)(struct tps6598x *tps);
 	int (*init)(struct tps6598x *tps);
 	int (*switch_power_state)(struct tps6598x *tps, u8 target_state);
+	/*
+	 * CD321x: sleep an empty port and wake it on connect, as macOS does
+	 * (traced on CD321x only)
+	 */
+	bool port_sleep;
 	bool (*read_data_status)(struct tps6598x *tps);
 	bool (*read_power_status)(struct tps6598x *tps);
 	int (*reset)(struct tps6598x *tps);
 	int (*connect)(struct tps6598x *tps, u32 status);
+	void (*probe_unplugged)(struct tps6598x *tps);
+	/* Around a suspend to RAM: tell the controller the system sleeps, and resync the port after the wake */
+	bool (*s2r_enter)(struct tps6598x *tps);
+	void (*s2r_leave)(struct tps6598x *tps);
 };
 
 struct tps6598x {
@@ -333,6 +344,8 @@ struct tps6598x {
 	struct delayed_work	wq_poll;
 
 	const struct tipd_data *data;
+	/* the S2R entry told the controller (tipd_suspend), so tipd_resume resyncs the port */
+	bool s2r_entered;
 };
 
 /* TPS_REG_USB4_STATUS */
@@ -364,14 +377,28 @@ struct cd321x_status {
 	u32 pwr_status;
 	u32 data_status;
 	u32 status_changed;
+	u32 data_status_changed;
 	struct usb_pd_identity partner_identity;
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;
 	struct tps6598x_usb4_status_reg usb4_status;
 };
 
+/* CD321x port power, as last set by the driver (UNKNOWN after probe) */
+enum cd321x_port_power {
+	CD321X_PORT_UNKNOWN,
+	CD321X_PORT_AWAKE,
+	CD321X_PORT_ASLEEP,
+};
+
 struct cd321x {
 	struct tps6598x tps;
+	enum cd321x_port_power port_power;
+	/* bench s2r_usbw: USBw 0x09 went out at the entry, so the wake answers it and skips the replug */
+	bool s2r_usbw_sent;
+	/* s2r_ssps=2: the port as Linux had it at the entry, compared at the wake */
+	u32 s2r_status;
+	u32 s2r_data_status;
 
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;
@@ -382,12 +409,19 @@ struct cd321x {
 
 	struct typec_mux *mux;
 	struct typec_mux_state state;
+	/* mux switches postponed in a row by a failed USB role drop */
+	unsigned int mux_retries;
 
 	struct typec_thunderbolt_switch *tbt_switch;
 
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+
+	struct fwnode_handle *connector_fwnode;
+	/* this port's ATC for the Apple display switch, -1 if none */
+	int dp_switch_atc;
+	u32 dp_switch_die;
 };
 
 struct sn201202x {

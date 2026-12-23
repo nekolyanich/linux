@@ -34,6 +34,7 @@
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -123,6 +124,21 @@
 
 #define MAX_NCLUSTERS	6
 
+/*
+ * Bench switches for a sleep that cuts the power (suspend-to-RAM through the
+ * firmware). fmt_restore: write the DAI format (set_fmt) again at the next
+ * prepare of each cluster. s2r_restore: also save the clusters in use at
+ * suspend_late and write them back at resume_early (raw writes at resume,
+ * which hung a J316 at s2idle in aurora's KFIX 11-07: off by default).
+ */
+static bool fmt_restore = true;
+module_param(fmt_restore, bool, 0644);
+MODULE_PARM_DESC(fmt_restore, "write the DAI format again after a firmware suspend (default on)");
+
+static bool s2r_restore;
+module_param(s2r_restore, bool, 0644);
+MODULE_PARM_DESC(s2r_restore, "save and restore the in-use clusters' registers across a firmware suspend (default off)");
+
 #define APPLE_MCA_FMTBITS (SNDRV_PCM_FMTBIT_S16_LE | \
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
@@ -153,6 +169,25 @@ struct mca_cluster {
 	int tdm_slot_width;
 	unsigned int tdm_tx_mask;
 	unsigned int tdm_rx_mask;
+
+	/*
+	 * What set_fmt wrote (the serdes' BCLK_POL bit and bit start, both
+	 * directions). It runs once, at the card's bind, and nothing writes
+	 * these again: fmt_lost asks the next prepare to, after a sleep that
+	 * cut the power.
+	 */
+	bool fmt_set;
+	bool fmt_lost;
+	u32 fmt_serdes_conf;
+	u32 fmt_bitstart;
+
+	/* Its registers across a sleep that cuts the power: mca_saved_regs, mca_saved_status */
+	u32 saved[32];
+	u32 saved_status[6];
+	u32 saved_dma[2];
+	u32 saved_port[3];
+	/* What was saved: 1 the port words only (a back end), 2 the whole cluster (a front end) */
+	u8 saved_kind;
 };
 
 struct mca_data {
@@ -387,14 +422,19 @@ static int mca_be_hw_free(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static void mca_fe_restore_fmt(struct mca_cluster *cl);
+
 static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			  struct snd_soc_dai *dai)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
 
-	if (cl->clk_provider)
+	/* A provider's domain came up in its back end's prepare, before this */
+	if (cl->clk_provider) {
+		mca_fe_restore_fmt(cl);
 		return 0;
+	}
 
 	/* Turn on the cluster power domain if not already in use */
 	if (!cl->syncgen_in_use) {
@@ -416,6 +456,7 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 			   SYNCGEN_STATUS_EN);
 	}
 	cl->syncgen_in_use |= 1 << substream->stream;
+	mca_fe_restore_fmt(cl);
 
 	return 0;
 }
@@ -558,6 +599,39 @@ static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 	return 0;
 }
 
+static void mca_fe_write_fmt(struct mca_cluster *cl)
+{
+	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
+		   SERDES_CONF_BCLK_POL, cl->fmt_serdes_conf);
+	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
+		   SERDES_CONF_BCLK_POL, cl->fmt_serdes_conf);
+	writel_relaxed(cl->fmt_bitstart,
+		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
+	writel_relaxed(cl->fmt_bitstart,
+		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+}
+
+/*
+ * After a sleep that cut the power the serdes are back at their reset values,
+ * and set_fmt does not run again: hw_params rewrites the slots and widths but
+ * keeps the BCLK polarity and bit start the hardware has. On a J416s that left
+ * the speaker sense words a bit off after a wake (speakersafetyd: "Negative
+ * power, bad ivsense data?") and the speakers crackling. Write the format back
+ * here, in the prepare, once the cluster's power domain is up and before the
+ * trigger starts a serdes.
+ */
+static void mca_fe_restore_fmt(struct mca_cluster *cl)
+{
+	if (!cl->fmt_lost)
+		return;
+	cl->fmt_lost = false;
+	if (!cl->fmt_set)
+		return;
+	mca_fe_write_fmt(cl);
+	dev_info(cl->host->dev,
+		 "cluster %d: DAI format written again after a firmware suspend\n", cl->no);
+}
+
 static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
@@ -609,14 +683,11 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
-	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+	cl->fmt_serdes_conf = serdes_conf;
+	cl->fmt_bitstart = bitstart;
+	cl->fmt_set = true;
+	cl->fmt_lost = false;
+	mca_fe_write_fmt(cl);
 
 	return 0;
 
@@ -1336,10 +1407,154 @@ static const struct of_device_id apple_mca_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_mca_of_match);
 
+/*
+ * hw_params, startup and prepare are the only places a stream's cluster, serdes, port and
+ * DMA adapter setup is written; an open stream (speakersafetyd keeps the sense capture open)
+ * keeps it across a sleep. A sleep that cuts the power (suspend-to-RAM through the
+ * platform's firmware path) takes the registers, so each cluster's are saved here, after
+ * ASoC suspended every stream, and written back before anything resumes them: the
+ * configuration first, then the port routing, the enables last. The NCO channels feeding the
+ * clusters come back in their own resume_early, which runs first (probe order). A sleep that
+ * kept the power writes the same values again.
+ */
+static const u16 mca_saved_regs[] = {
+	/* configuration */
+	REG_MCLK_CONF, REG_SYNCGEN_HI_PERIOD, REG_SYNCGEN_LO_PERIOD, REG_SYNCGEN_MCLK_SEL,
+	CLUSTER_RXA_OFF + 0x4, CLUSTER_RXA_OFF + 0x8, CLUSTER_RXA_OFF + 0xc,
+	CLUSTER_RXA_OFF + 0x10, CLUSTER_RXA_OFF + 0x14, CLUSTER_RXA_OFF + 0x18,
+	CLUSTER_TXA_OFF + 0x4, CLUSTER_TXA_OFF + 0x8, CLUSTER_TXA_OFF + 0xc,
+	CLUSTER_TXA_OFF + 0x10, CLUSTER_TXA_OFF + 0x14, CLUSTER_TXA_OFF + 0x18,
+	CLUSTER_RXB_OFF + 0x4, CLUSTER_RXB_OFF + 0x8, CLUSTER_RXB_OFF + 0xc,
+	CLUSTER_RXB_OFF + 0x10, CLUSTER_RXB_OFF + 0x14, CLUSTER_RXB_OFF + 0x18,
+	CLUSTER_TXB_OFF + 0x4, CLUSTER_TXB_OFF + 0x8, CLUSTER_TXB_OFF + 0xc,
+	CLUSTER_TXB_OFF + 0x10, CLUSTER_TXB_OFF + 0x14, CLUSTER_TXB_OFF + 0x18,
+	REG_INTMASK,
+	/* routing, then the enables */
+	REG_PORT_CLOCK_SEL, REG_PORT_DATA_SEL, REG_PORT_ENABLES,
+};
+
+static_assert(ARRAY_SIZE(mca_saved_regs) <= 32);
+
+/* After the list above: the clock enable, the sync generator, each serdes unit's status. */
+static const u16 mca_saved_status[] = {
+	REG_STATUS, REG_SYNCGEN_STATUS,
+	CLUSTER_RXA_OFF, CLUSTER_TXA_OFF, CLUSTER_RXB_OFF, CLUSTER_TXB_OFF,
+};
+
+static_assert(ARRAY_SIZE(mca_saved_status) == 6);
+
+/* Port words, the only ones a back end writes (startup), on a block its front end powers. */
+static const u16 mca_saved_port[] = { REG_PORT_CLOCK_SEL, REG_PORT_DATA_SEL, REG_PORT_ENABLES };
+
+/*
+ * 2: a front end holding its cluster's power domain (pd_link: clocks or sync generator on),
+ * every register the driver writes there. 1: a back end in use, only its port words, as the
+ * driver touches no other there. 0: neither.
+ */
+static u8 mca_cluster_saved_kind(struct mca_cluster *cl)
+{
+	if (cl->pd_link || cl->syncgen_in_use)
+		return 2;
+	if (cl->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] ||
+	    cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] ||
+	    cl->port_clk_started[SNDRV_PCM_STREAM_PLAYBACK] ||
+	    cl->port_clk_started[SNDRV_PCM_STREAM_CAPTURE])
+		return 1;
+	return 0;
+}
+
+static int __maybe_unused apple_mca_suspend_late(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i, j, n = 0;
+
+	if (!pm_suspend_via_firmware() || !s2r_restore)
+		return 0;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+
+		cl->saved_kind = mca_cluster_saved_kind(cl);
+		if (!cl->saved_kind)
+			continue;
+		n++;
+		if (cl->saved_kind == 1) {
+			for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
+				cl->saved_port[j] = readl_relaxed(cl->base + mca_saved_port[j]);
+			continue;
+		}
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+			cl->saved[j] = readl_relaxed(cl->base + mca_saved_regs[j]);
+		for (j = 0; j < ARRAY_SIZE(mca_saved_status); j++)
+			cl->saved_status[j] = readl_relaxed(cl->base + mca_saved_status[j]);
+		cl->saved_dma[0] = readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
+		cl->saved_dma[1] = readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+	}
+	if (n)
+		dev_info(dev, "%d cluster(s) in use: registers saved for the sleep\n", n);
+
+	return 0;
+}
+
+static int __maybe_unused apple_mca_resume_early(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i, j, n = 0;
+
+	if (!pm_resume_via_firmware())
+		return 0;
+
+	/* No register access here: the next prepare writes the format */
+	for (i = 0; i < mca->nclusters && fmt_restore; i++)
+		mca->clusters[i].fmt_lost = true;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+		const u32 *st = cl->saved_status;
+		u8 kind = cl->saved_kind;
+
+		if (!kind)
+			continue;
+		n++;
+		if (kind == 1)
+			continue;	/* after every front end, below */
+		writel_relaxed(cl->saved_dma[0], mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
+		writel_relaxed(cl->saved_dma[1], mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+			writel_relaxed(cl->saved[j], cl->base + mca_saved_regs[j]);
+		/* Serdes units held in reset or off as they were; their enables after the clock. */
+		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
+			writel_relaxed(st[j] & ~SERDES_STATUS_EN, cl->base + mca_saved_status[j]);
+		writel_relaxed(st[1], cl->base + REG_SYNCGEN_STATUS);
+		writel_relaxed(st[0], cl->base + REG_STATUS);
+		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
+			if (st[j] & SERDES_STATUS_EN)
+				writel_relaxed(st[j], cl->base + mca_saved_status[j]);
+	}
+	/* The back ends' ports, once the front ends driving them are back. */
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+
+		if (cl->saved_kind == 1)
+			for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
+				writel_relaxed(cl->saved_port[j], cl->base + mca_saved_port[j]);
+		cl->saved_kind = 0;
+	}
+	if (n)
+		dev_info(dev, "%d cluster(s) in use: registers back after the sleep\n", n);
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_mca_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_suspend_late, apple_mca_resume_early)
+};
+
 static struct platform_driver apple_mca_driver = {
 	.driver = {
 		.name = "apple-mca",
 		.of_match_table = apple_mca_of_match,
+		.pm = pm_sleep_ptr(&apple_mca_pm_ops),
 	},
 	.probe = apple_mca_probe,
 	.remove = apple_mca_remove,

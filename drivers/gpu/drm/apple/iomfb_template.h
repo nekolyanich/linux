@@ -18,14 +18,8 @@
 #include "version_utils.h"
 
 struct DCP_FW_NAME(dcp_swap) {
-	u64 ts1;
-	u64 ts2;
-
-	u64 unk_10;
-	u64 unk_18;
-	u64 ts64_unk;
-	u64 unk_28;
-	u64 ts3;
+	/* IOMobileFramebuffer timestamp types 1 through 7, in wire order. */
+	u64 timestamp[7];
 	u64 unk_38;
 
 	u64 flags1;
@@ -54,6 +48,27 @@ struct DCP_FW_NAME(dcp_swap) {
 #else
 	u8 unk_2cc[0x40];
 #endif
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	/*
+	 * Firmware 13.5: brightness and EDR as binary64 values, each valid in
+	 * this swap when its flag is 1 (aurora 26c2b3e7; macOS 13 trace,
+	 * notes/display/panel-edr-macos.md). Nits, the backlight limit in nits,
+	 * the EDR scale (1/H), a field macOS sets to 1.0 in its first swap, and
+	 * the EDR headroom.
+	 */
+	u32 unk_2e0;
+	u8 unk_2e4[3];
+	u8 bl_flags[5];
+	__le64 bl_nits;
+	__le64 bl_limit;
+	__le64 edr_scale;
+	__le64 edr_unk_304;
+	u8 unk_30c[0x57];
+	__le64 edr_headroom;
+	u8 unk_36b[0xf5];
+	u32 unk_flags;
+	u32 unk_flags2;
+#else
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7, 0)
 	u32 unk_2e0;
 #else
@@ -80,7 +95,18 @@ struct DCP_FW_NAME(dcp_swap) {
 	u32 unk_flags;
 	u32 unk_flags2;
 #endif
+#endif
 } __packed;
+
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_flags) == 0x2e7);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_nits) == 0x2ec);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), bl_limit) == 0x2f4);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_scale) == 0x2fc);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_unk_304) == 0x304);
+static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), edr_headroom) == 0x363);
+static_assert(sizeof(struct DCP_FW_NAME(dcp_swap)) == 0x468);
+#endif
 
 /* Information describing a surface */
 struct DCP_FW_NAME(dcp_surface) {
@@ -208,5 +234,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_start)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp);
+/* Bench: DCPPowerManager A500 (13.x), the AP link drained before an AP idle; -EOPNOTSUPP elsewhere */
+int DCP_FW_NAME(iomfb_s2r_link_sleep)(struct apple_dcp *dcp, bool teardown);
 
 #endif

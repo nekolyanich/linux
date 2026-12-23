@@ -263,6 +263,97 @@ TRACE_EVENT(iomfb_swap_submit,
 		      __entry->swap_id)
 );
 
+TRACE_EVENT(iomfb_vrr_timestamps,
+	    TP_PROTO(struct apple_dcp *dcp, bool enabled, u64 timestamp,
+		     u64 submit_timestamp),
+	    TP_ARGS(dcp, enabled, timestamp, submit_timestamp),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(bool, enabled)
+			     __field(u64, timestamp)
+			     __field(u64, submit_timestamp)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->enabled = enabled;
+			   __entry->timestamp = timestamp;
+			   __entry->submit_timestamp = submit_timestamp;
+	    ),
+	    TP_printk("dcp=%llx, enabled=%u, timestamp=%llu, previous=%llu",
+		      __entry->dcp, __entry->enabled, __entry->timestamp,
+		      __entry->submit_timestamp)
+);
+
+TRACE_EVENT(iomfb_vrr_floor,
+	    TP_PROTO(struct apple_dcp *dcp, bool enabled, u32 min_rate),
+	    TP_ARGS(dcp, enabled, min_rate),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(bool, enabled)
+			     __field(u32, min_rate)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->enabled = enabled;
+			   __entry->min_rate = min_rate;
+	    ),
+	    TP_printk("dcp=%llx, vrr_enabled=%u, min_rate=%u.%04u Hz",
+		      __entry->dcp, __entry->enabled, __entry->min_rate >> 16,
+		      ((__entry->min_rate & 0xffff) * 10000) >> 16)
+);
+
+/* The EDR fields of a 13.5 panel swap: headroom H and target (16.16), nits. */
+TRACE_EVENT(iomfb_edr,
+	    TP_PROTO(struct apple_dcp *dcp, bool edr, u32 hm, u32 target,
+		     u64 nits_mn, u64 limit_mn),
+	    TP_ARGS(dcp, edr, hm, target, nits_mn, limit_mn),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(bool, edr)
+			     __field(u32, hm)
+			     __field(u32, target)
+			     __field(u64, nits_mn)
+			     __field(u64, limit_mn)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->edr = edr;
+			   __entry->hm = hm;
+			   __entry->target = target;
+			   __entry->nits_mn = nits_mn;
+			   __entry->limit_mn = limit_mn;
+	    ),
+	    TP_printk("dcp=%llx, edr=%u, H=%u.%04u, target=%u.%04u, nits=%llu.%03llu, limit=%llu.%03llu",
+		      __entry->dcp, __entry->edr,
+		      __entry->hm >> 16, ((__entry->hm & 0xffff) * 10000) >> 16,
+		      __entry->target >> 16, ((__entry->target & 0xffff) * 10000) >> 16,
+		      __entry->nits_mn / 1000, __entry->nits_mn % 1000,
+		      __entry->limit_mn / 1000, __entry->limit_mn % 1000)
+);
+
+/* A colour block of the EDR panel's input stage (fw 13.5 A437), and its status. */
+TRACE_EVENT(iomfb_edr_block,
+	    TP_PROTO(struct apple_dcp *dcp, u32 block, u32 slot, bool pq, u32 ret),
+	    TP_ARGS(dcp, block, slot, pq, ret),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(u32, block)
+			     __field(u32, slot)
+			     __field(bool, pq)
+			     __field(u32, ret)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->block = block;
+			   __entry->slot = slot;
+			   __entry->pq = pq;
+			   __entry->ret = ret;
+	    ),
+	    TP_printk("dcp=%llx, block=%#x, slot=%u, %s, ret=%u",
+		      __entry->dcp, __entry->block, __entry->slot,
+		      __entry->pq ? "pq" : "sdr", __entry->ret)
+);
+
 TRACE_EVENT(iomfb_swap_complete,
 	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id),
 	    TP_ARGS(dcp, swap_id),
@@ -377,18 +468,21 @@ TRACE_EVENT(dptxport_init, TP_PROTO(struct apple_dcp *dcp, u64 unit),
 
 TRACE_EVENT(
 	dptxport_apcall,
-	TP_PROTO(struct dptx_port *dptx, int idx, size_t len),
-	TP_ARGS(dptx, idx, len),
+	TP_PROTO(struct dptx_port *dptx, u16 group, int idx, size_t len),
+	TP_ARGS(dptx, group, idx, len),
 
 	TP_STRUCT__entry(__string(devname, dev_name(dptx->service->ep->dcp->dev))
-			__field(u32, unit) __field(int, idx) __field(size_t, len)),
+			__field(u32, unit) __field(u16, group) __field(int, idx)
+			__field(size_t, len)),
 
 	TP_fast_assign(__assign_str(devname);
-		       __entry->unit = dptx->unit; __entry->idx = idx; __entry->len = len;),
+		       __entry->unit = dptx->unit; __entry->group = group;
+		       __entry->idx = idx; __entry->len = len;),
 
-	TP_printk("%s: dptx%d: AP Call %d (%s) with len %lu", __get_str(devname),
-		  __entry->unit,
-		  __entry->idx, show_dptxport_apcall(__entry->idx), __entry->len));
+	TP_printk("%s: dptx%d: AP Call %u:%d (%s) with len %lu", __get_str(devname),
+		  __entry->unit, __entry->group, __entry->idx,
+		  __entry->group ? "-" : show_dptxport_apcall(__entry->idx),
+		  __entry->len));
 
 TRACE_EVENT(
 	dptxport_validate_connection,

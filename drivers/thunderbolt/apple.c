@@ -88,11 +88,15 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/delay.h>
+#include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/dp-switch.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
@@ -183,6 +187,10 @@ struct apple_cio {
 	int nhi_boot_status;
 
 	struct typec_thunderbolt_switch_dev *tbt_switch;
+
+	/* Bench: the complex is stopped across a system sleep, see apple_cio_pm_notify() */
+	struct notifier_block pm_nb;
+	bool stopped_for_sleep;
 };
 
 /**
@@ -219,6 +227,19 @@ struct apple_nhi {
 	const char **tx_irq_names;
 	const char **rx_irq_names;
 	size_t n_rings;
+
+	/*
+	 * Host router DP IN adapters: the display switch routes a DCP into
+	 * the port's dpin0/1 while a DP tunnel from them is up.
+	 */
+	struct apple_nhi_dpin {
+		u32 adapter;
+		bool hpd;
+	} dpin[2];
+	int dp_switch_atc;
+	u32 dp_switch_die;
+	/* a DCP became free: offer DP IN adapters that gave up waiting */
+	struct notifier_block dcp_free_nb;
 };
 
 #define nhi_to_anhi(nhi_) container_of((nhi_), struct apple_nhi, nhi)
@@ -460,12 +481,54 @@ static void apple_nhi_ring_configure(struct tb_ring *ring, u32 flags, u32 e2e_fl
 	writel(flags | e2e_flags, options);
 }
 
+static void apple_nhi_dpin_hpd(struct apple_nhi *anhi, int i, bool hpd)
+{
+	if (anhi->dp_switch_atc < 0 || anhi->dpin[i].hpd == hpd)
+		return;
+	anhi->dpin[i].hpd = hpd;
+	apple_dp_switch_hotplug(anhi->dp_switch_die, anhi->dp_switch_atc,
+				APPLE_DP_SWITCH_DPIN0 + i, hpd);
+}
+
+static int apple_nhi_dp_in_enable(struct tb_nhi *nhi, struct tb_port *in, bool enable)
+{
+	struct apple_nhi *anhi = nhi_to_anhi(nhi);
+
+	for (int i = 0; i < ARRAY_SIZE(anhi->dpin); i++) {
+		if (anhi->dpin[i].adapter && anhi->dpin[i].adapter == in->port) {
+			apple_nhi_dpin_hpd(anhi, i, enable);
+			break;
+		}
+	}
+
+	return 0;
+}
+
+static void apple_nhi_probe_dpin(struct apple_nhi *anhi)
+{
+	u32 atc;
+	int n;
+
+	anhi->dp_switch_atc = -1;
+	n = of_property_count_u32_elems(anhi->np, "apple,dpin-adapters");
+	if (n <= 0 || of_property_read_u32(anhi->np, "apple,dp-switch-atc", &atc))
+		return;
+	n = min_t(int, n, ARRAY_SIZE(anhi->dpin));
+
+	for (int i = 0; i < n; i++)
+		of_property_read_u32_index(anhi->np, "apple,dpin-adapters", i,
+					   &anhi->dpin[i].adapter);
+	anhi->dp_switch_atc = atc;
+	of_property_read_u32(anhi->np, "apple,dp-switch-die", &anhi->dp_switch_die);
+}
+
 static const struct tb_nhi_ops apple_nhi_ops = {
 	.request_ring_irq = apple_nhi_request_irq,
 	.release_ring_irq = apple_nhi_release_irq,
 	.ring_interrupt_active = apple_nhi_ring_interrupt_active,
 	.ring_interrupt_mask = apple_nhi_ring_interrupt_mask,
 	.ring_configure = apple_nhi_ring_configure,
+	.dp_in_enable = apple_nhi_dp_in_enable,
 };
 
 static const struct tb_nhi_ring_layout apple_nhi_ring_layout = {
@@ -476,6 +539,14 @@ static const struct tb_nhi_ring_layout apple_nhi_ring_layout = {
 	.rx_options_base = APPLE_CIO_NHI_RXRING_DESC_BASE + 0x10,
 	.options_stride = APPLE_CIO_NHI_RING_STRIDE,
 };
+static int apple_nhi_dcp_free(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct apple_nhi *anhi = container_of(nb, struct apple_nhi, dcp_free_nb);
+
+	tb_reoffer_dp_in(anhi->tb);
+	return NOTIFY_OK;
+}
 
 static int apple_nhi_probe(struct platform_device *pdev)
 {
@@ -529,12 +600,15 @@ static int apple_nhi_probe(struct platform_device *pdev)
 	if (ret)
 		goto err;
 
+	apple_nhi_probe_dpin(anhi);
+
 	spin_lock_init(&anhi->nhi.lock);
 	anhi->nhi.iommu_dma_protection = true;
 	anhi->nhi.ops = &apple_nhi_ops;
 	anhi->nhi.ring_layout = &apple_nhi_ring_layout;
 	anhi->nhi.iobase = anhi->nhi_base;
-	anhi->nhi.quirks = QUIRK_NO_DMA_PORT | QUIRK_NO_USB3_BW_ALLOC;
+	anhi->nhi.quirks = QUIRK_NO_DMA_PORT | QUIRK_NO_USB3_BW_ALLOC | QUIRK_NO_SYSTEM_SLEEP |
+			   QUIRK_KEEP_TUNNELS;
 
 	anhi->nhi.hop_count = readl(anhi->nhi_base + APPLE_CIO_NHI_HOP_COUNT) &
 			      APPLE_CIO_NHI_HOP_COUNT_MASK;
@@ -610,6 +684,11 @@ static int apple_nhi_probe(struct platform_device *pdev)
 
 	mutex_unlock(&anhi->tb->lock);
 
+	if (anhi->dp_switch_atc >= 0) {
+		anhi->dcp_free_nb.notifier_call = apple_nhi_dcp_free;
+		apple_dp_switch_register_dcp_free(&anhi->dcp_free_nb);
+	}
+
 	acio->nhi_boot_status = 0;
 	complete(&acio->nhi_boot_completion);
 	return 0;
@@ -628,8 +707,20 @@ static void apple_nhi_remove(struct platform_device *pdev)
 {
 	struct apple_nhi *anhi = platform_get_drvdata(pdev);
 
+	if (anhi->dcp_free_nb.notifier_call)
+		apple_dp_switch_unregister_dcp_free(&anhi->dcp_free_nb);
 	tb_domain_remove(anhi->tb);
 	wait_for_completion(&anhi->nhi.domain_released);
+
+	/*
+	 * An unplug takes the NHI away (cable info 0 stops ACIO) faster than
+	 * the connection manager deactivates the DP tunnel, and tb_stop()
+	 * leaves DP tunnels alone, so dp_in_enable(false) never runs and DCP
+	 * still thinks the display is there: after a replug it neither
+	 * reroutes nor connects. Tell the display switch here instead.
+	 */
+	for (int i = 0; i < ARRAY_SIZE(anhi->dpin); i++)
+		apple_nhi_dpin_hpd(anhi, i, false);
 }
 
 static const struct of_device_id apple_nhi_match[] = {
@@ -640,10 +731,70 @@ static const struct of_device_id apple_nhi_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_nhi_match);
 
+/*
+ * ACIO stays powered through suspend-to-idle, so the NHI only has to let the
+ * connection manager take the domain through system sleep, as the PCI NHI
+ * does. Driver data is struct apple_nhi, not struct tb, hence these wrappers.
+ */
+static int apple_nhi_suspend(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	return tb_domain_suspend(anhi->tb);
+}
+
+static int apple_nhi_suspend_noirq(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	return tb_domain_suspend_noirq(anhi->tb);
+}
+
+static int apple_nhi_resume_noirq(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	return tb_domain_resume_noirq(anhi->tb);
+}
+
+static int apple_nhi_freeze_noirq(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	return tb_domain_freeze_noirq(anhi->tb);
+}
+
+static int apple_nhi_thaw_noirq(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	return tb_domain_thaw_noirq(anhi->tb);
+}
+
+static void apple_nhi_complete(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	tb_domain_complete(anhi->tb);
+}
+
+static const struct dev_pm_ops apple_nhi_pm_ops = {
+	.suspend = apple_nhi_suspend,
+	.suspend_noirq = apple_nhi_suspend_noirq,
+	.resume_noirq = apple_nhi_resume_noirq,
+	.freeze_noirq = apple_nhi_freeze_noirq,
+	.thaw_noirq = apple_nhi_thaw_noirq,
+	.poweroff = apple_nhi_suspend,
+	.poweroff_noirq = apple_nhi_suspend_noirq,
+	.restore_noirq = apple_nhi_resume_noirq,
+	.complete = apple_nhi_complete,
+};
+
 static struct platform_driver apple_nhi_driver = {
 	.driver = {
 		.name = "thunderbolt-apple-nhi",
 		.of_match_table = apple_nhi_match,
+		.pm = pm_sleep_ptr(&apple_nhi_pm_ops),
 	},
 	.probe = apple_nhi_probe,
 	.remove = apple_nhi_remove,
@@ -682,6 +833,7 @@ static void apple_cio_stop(struct apple_cio *acio)
 		if (acio->pd_list->pd_links[i])
 			device_link_del(acio->pd_list->pd_links[i]);
 		acio->pd_list->pd_links[i] = NULL;
+		dev_pm_syscore_device(acio->pd_list->pd_devs[i], false);
 	}
 
 	acio->current_cable_info = 0;
@@ -715,6 +867,12 @@ static int apple_cio_start(struct apple_cio *acio)
 			goto remove_links;
 		}
 		acio->pd_list->pd_links[i] = link;
+		/*
+		 * ACIO holds these domains for as long as the cable is there. Keep
+		 * system sleep from cycling them behind its back: that kills the M3
+		 * and the NHI under their still bound drivers.
+		 */
+		dev_pm_syscore_device(acio->pd_list->pd_devs[i], true);
 	}
 
 	/*
@@ -789,6 +947,7 @@ remove_links:
 		if (acio->pd_list->pd_links[i])
 			device_link_del(acio->pd_list->pd_links[i]);
 		acio->pd_list->pd_links[i] = NULL;
+		dev_pm_syscore_device(acio->pd_list->pd_devs[i], false);
 	}
 	return ret;
 }
@@ -855,6 +1014,13 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 	if (acio->target_cable_info == acio->current_cable_info)
 		return 0;
 
+	/* Stopped for a sleep: the PM notifier starts it after the wake, with this target */
+	if (acio->stopped_for_sleep) {
+		dev_info(acio->dev, "bench: cable info 0x%x kept for the start after the sleep\n",
+			 acio->target_cable_info);
+		return 0;
+	}
+
 	/*
 	 * Transitions between different cables without a shutdown inbetween are invalid and can
 	 * only happen when there's a bug inside the Type-C PD driver. If we tried such a
@@ -879,6 +1045,104 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 	apple_cio_stop(acio);
 	return 0;
 }
+
+/*
+ * Bench (tanabota dl17-21): a real S2R cut leaves the CIO block in reset and its M3 without firmware,
+ * and nothing restarts it: the NHI's DART then hangs the wake in its resume_noirq (dl21). Stop the
+ * complex before the sleep as an unplug would, and start it again after as a plug would: the
+ * tunnel and the devices behind it come back as after a replug. Outside the device callbacks, so no
+ * child is added or removed during the device phases.
+ */
+static bool bench_stop_for_sleep = true;
+module_param(bench_stop_for_sleep, bool, 0644);
+static unsigned int bench_stop_settle_ms = 1000;
+module_param(bench_stop_settle_ms, uint, 0644);
+
+static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_cio *acio = container_of(nb, struct apple_cio, pm_nb);
+	int ret;
+
+	guard(mutex)(&acio->lock);
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		if (!bench_stop_for_sleep || !acio->current_cable_info)
+			break;
+		dev_info(acio->dev, "bench: stopping the complex for the sleep (cable info %#x)\n",
+			 acio->current_cable_info);
+		apple_cio_stop(acio);
+		acio->stopped_for_sleep = true;
+		/*
+		 * The stop's teardown runs on after it: the tunnel's USB devices
+		 * disconnect and the DCP releases its DP port within ~150 ms.
+		 * Racing the freeze and .suspend, it hung the entry (bench 0 of 4,
+		 * 8 of 8 with the wait).
+		 */
+		msleep(bench_stop_settle_ms);
+		break;
+	case PM_POST_SUSPEND:
+		if (!acio->stopped_for_sleep)
+			break;
+		acio->stopped_for_sleep = false;
+		if (acio->current_cable_info)
+			break;
+		if (!acio->target_cable_info) {
+			dev_info(acio->dev, "bench: no cable after the sleep, the complex stays off\n");
+			break;
+		}
+		ret = apple_cio_start(acio);
+		dev_info(acio->dev, "bench: complex started again after the sleep: %d\n", ret);
+		break;
+	}
+	return NOTIFY_OK;
+}
+
+/*
+ * Bench: "echo 1 > /sys/module/thunderbolt_apple/parameters/bench_cycle" stops every
+ * started ACIO complex as the sleep entry does, waits 2 s, and starts it again, with no
+ * sleep in between: does the tunnel's USB come back without the cut?
+ */
+#define APPLE_CIO_BENCH_MAX 4
+static struct apple_cio *bench_acios[APPLE_CIO_BENCH_MAX];
+static DEFINE_MUTEX(bench_acios_lock);
+
+static int bench_cycle_set(const char *val, const struct kernel_param *kp)
+{
+	u32 info[APPLE_CIO_BENCH_MAX] = {};
+	int i, ret;
+
+	guard(mutex)(&bench_acios_lock);
+	for (i = 0; i < APPLE_CIO_BENCH_MAX; i++) {
+		struct apple_cio *acio = bench_acios[i];
+
+		if (!acio)
+			continue;
+		guard(mutex)(&acio->lock);
+		if (!acio->current_cable_info)
+			continue;
+		info[i] = acio->current_cable_info;
+		dev_info(acio->dev, "bench: cycle: stopping the complex (cable info %#x)\n", info[i]);
+		apple_cio_stop(acio);
+	}
+	msleep(2000);
+	for (i = 0; i < APPLE_CIO_BENCH_MAX; i++) {
+		struct apple_cio *acio = bench_acios[i];
+
+		if (!acio || !info[i])
+			continue;
+		guard(mutex)(&acio->lock);
+		if (acio->current_cable_info || !acio->target_cable_info)
+			continue;
+		ret = apple_cio_start(acio);
+		dev_info(acio->dev, "bench: cycle: complex started again: %d\n", ret);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops bench_cycle_ops = {
+	.set = bench_cycle_set,
+};
+module_param_cb(bench_cycle, &bench_cycle_ops, NULL, 0200);
 
 static int apple_cio_probe(struct platform_device *pdev)
 {
@@ -953,6 +1217,18 @@ static int apple_cio_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(acio->tbt_switch),
 				     "Unable to register thunderbolt switch\n");
 
+	acio->pm_nb.notifier_call = apple_cio_pm_notify;
+	register_pm_notifier(&acio->pm_nb);
+	scoped_guard(mutex, &bench_acios_lock) {
+		int i;
+
+		for (i = 0; i < APPLE_CIO_BENCH_MAX; i++)
+			if (!bench_acios[i]) {
+				bench_acios[i] = acio;
+				break;
+			}
+	}
+
 	return 0;
 }
 
@@ -960,30 +1236,20 @@ static void apple_cio_remove(struct platform_device *pdev)
 {
 	struct apple_cio *acio = platform_get_drvdata(pdev);
 
+	unregister_pm_notifier(&acio->pm_nb);
+	scoped_guard(mutex, &bench_acios_lock) {
+		int i;
+
+		for (i = 0; i < APPLE_CIO_BENCH_MAX; i++)
+			if (bench_acios[i] == acio)
+				bench_acios[i] = NULL;
+	}
 	typec_thunderbolt_switch_unregister(acio->tbt_switch);
 
 	guard(mutex)(&acio->lock);
 	if (acio->current_cable_info)
 		apple_cio_stop(acio);
 }
-
-static int apple_cio_prepare(struct device *dev)
-{
-	struct apple_cio *acio = dev_get_drvdata(dev);
-
-	guard(mutex)(&acio->lock);
-
-	if (acio->current_cable_info) {
-		dev_err(dev, "unable to suspend while a USB4/Thunderbolt connection is active\n");
-		return -EBUSY;
-	}
-
-	return 0;
-}
-
-static const struct dev_pm_ops apple_cio_pm_ops = {
-	.prepare = apple_cio_prepare,
-};
 
 static const struct of_device_id apple_acio_match[] = {
 	{
@@ -997,7 +1263,6 @@ static struct platform_driver apple_cio_driver = {
 	.driver = {
 		.name = "thunderbolt-apple-acio",
 		.of_match_table = apple_acio_match,
-		.pm = pm_sleep_ptr(&apple_cio_pm_ops),
 	},
 	.probe = apple_cio_probe,
 	.remove = apple_cio_remove,

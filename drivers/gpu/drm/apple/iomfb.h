@@ -52,6 +52,9 @@ enum dcpep_type {
  * behaviour at runtime.
  */
 enum iomfb_parameter {
+	/* sent by macOS 13.5 after each external mode set, see dcp_after_mode_set() */
+	IOMFBPARAM_EXT_3 = 3,
+	IOMFBPARAM_EXT_HDR = 6,
 	IOMFBPARAM_ADAPTIVE_SYNC = 14,
 };
 
@@ -166,6 +169,8 @@ enum dcpep_method {
 	iomfbep_last_client_close,
 	iomfbep_abort_swaps_dcp,
 	iomfbep_set_matrix,
+	dcpep_s2r_link_sleep,
+	dcpep_set_block_dcp,
 	dcpep_num_methods
 };
 
@@ -297,6 +302,25 @@ struct dcp_set_parameter_dcp {
 	u32 value[8];
 	u32 count;
 } __packed;
+
+/*
+ * set_block_dcp (fw 13.5 A437), as macOS 13 sends it: @client is an AP
+ * pointer there, 0 here; @params[0] is the swap the block is staged for.
+ */
+#define DCP_BLOCK_DATA_MAX	0x1000
+
+struct dcp_set_block_dcp_req {
+	u64 client;
+	u32 block;
+	u32 index;
+	u64 params[8];
+	u32 param_count;
+	u8 data[DCP_BLOCK_DATA_MAX];
+	u64 length;
+	u32 unk[4];
+} __packed;
+
+static_assert(sizeof(struct dcp_set_block_dcp_req) == 0x106c);
 
 struct dcp_swap_complete_intent_gated {
 	u32 swap_id;

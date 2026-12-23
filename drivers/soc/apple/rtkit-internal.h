@@ -29,6 +29,25 @@ struct apple_rtkit {
 
 	struct apple_mbox *mbox;
 
+	/* Each handshake step's wait, apple_rtkit_set_handshake_timeout() */
+	unsigned int handshake_timeout_ms;
+	/* apple_rtkit_ap_power_noirq: the handshake waits poll the mailbox in 10 ms slices (aurora) */
+	bool poll_waits;
+	/*
+	 * apple_rtkit_warm_restart (aurora, retained session): the next endpoint
+	 * map is answered as macOS answers a restarted coprocessor, echoing the
+	 * map, and starts no endpoint; warm_last_mask limits the last part's echo.
+	 */
+	bool warm_restart;
+	u32 warm_last_mask;
+	/* Restarted warm since the last reinit: the buffers stay live */
+	bool warm_session;
+	/* A changed buffer request was refused in a warm session (apple_rtkit_keep_refused) */
+	bool keep_refused;
+	/* apple_rtkit_set_oslog_echo: OSLOG counters echoed; one the receive work still owes */
+	bool oslog_echo;
+	u64 oslog_owed;
+
 	struct completion epmap_completion;
 	struct completion iop_pwr_ack_completion;
 	struct completion ap_pwr_ack_completion;

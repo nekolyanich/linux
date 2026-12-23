@@ -33,7 +33,16 @@ void dcp_poweroff(struct platform_device *pdev);
 void dcp_poweron(struct platform_device *pdev);
 int dcp_set_crc(struct drm_crtc *crtc, bool enabled);
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
+int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
+		       struct drm_atomic_commit *commit);
 int dcp_get_connector_type(struct platform_device *pdev);
+bool dcp_panel_edr(struct platform_device *pdev);
+u64 dcp_frame_rate_mhz(struct platform_device *pdev);
+bool dcp_wants_switch_connector(struct platform_device *pdev);
+bool dcp_connector_is_current(struct platform_device *pdev,
+			      struct apple_connector *connector);
+void dcp_link_switch_connector(struct platform_device *pdev,
+			       struct apple_connector *connector);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 unsigned long* dcp_get_iomfb_surfaces(struct platform_device *pdev);
 void dcp_link(struct platform_device *pdev, struct apple_crtc *apple,
@@ -60,11 +69,21 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_shutdown(struct apple_dcp *dcp);
+int iomfb_s2r_link_sleep(struct apple_dcp *dcp);
 /* rtkit message handler for IOMFB messages */
 void iomfb_recv_msg(struct apple_dcp *dcp, u64 message);
 
 int systemep_init(struct apple_dcp *dcp);
 int dptxep_init(struct apple_dcp *dcp);
+
+int dcp_switch_connect(struct apple_dcp *dcp, u32 die, u32 atc, u32 port);
+void dcp_switch_disconnect(struct apple_dcp *dcp, bool teardown);
+bool dcp_switch_available(struct apple_dcp *dcp);
+void dp_switch_kick(void);
+bool apple_dp_switch_held(void);
+int dp_switch_add_dcp(struct apple_dcp *dcp);
+void dp_switch_remove_dcp(struct apple_dcp *dcp);
+void dp_switch_unbind_dcp(struct apple_dcp *dcp);
 int ibootep_init(struct apple_dcp *dcp);
 int dpavservep_init(struct apple_dcp *dcp);
 int avep_init(struct apple_dcp *dcp);

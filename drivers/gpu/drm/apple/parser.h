@@ -93,6 +93,8 @@ struct dcp_display_mode {
 	struct dcp_color_mode sdr_444;
 	struct dcp_color_mode sdr;
 	struct dcp_color_mode best;
+	/* the timing's PQ BT.2020 element for an HDR output, score -1 if none */
+	struct dcp_color_mode pq;
 	bool vrr;
 };
 
@@ -104,7 +106,8 @@ struct dimension {
 int parse(const void *blob, size_t size, struct dcp_parse_ctx *ctx);
 struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 					 unsigned int *count, int width_mm,
-					 int height_mm, unsigned notch_height);
+					 int height_mm, unsigned notch_height,
+					 bool internal);
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			     int *height_mm);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,

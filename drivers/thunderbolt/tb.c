@@ -13,6 +13,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/platform_data/x86/apple.h>
 
+#include "nhi.h"
 #include "tb.h"
 #include "tb_regs.h"
 #include "tunnel.h"
@@ -3130,7 +3131,9 @@ static int tb_suspend_noirq(struct tb *tb)
 	struct tb_cm *tcm = tb_priv(tb);
 
 	tb_dbg(tb, "suspending...\n");
-	tb_disconnect_and_release_dp(tb);
+	/* a kept DP tunnel leaves the display powered down, not unplugged */
+	if (!(tb->nhi->quirks & QUIRK_KEEP_TUNNELS))
+		tb_disconnect_and_release_dp(tb);
 	tb_switch_exit_redrive(tb->root_switch);
 	tb_switch_suspend(tb->root_switch, false);
 	tcm->hotplug_active = false; /* signal tb_handle_hotplug to quit */
@@ -3211,6 +3214,11 @@ static int tb_resume_noirq(struct tb *tb)
 	tb_free_unplugged_xdomains(tb->root_switch);
 	tb_restore_children(tb->root_switch);
 
+	if (tb->nhi->quirks & QUIRK_KEEP_TUNNELS) {
+		tb_dbg(tb, "tunnels kept across sleep\n");
+		goto out;
+	}
+
 	/*
 	 * If we get here from suspend to disk the boot firmware or the
 	 * restore kernel might have created tunnels of its own. Since
@@ -3243,6 +3251,7 @@ static int tb_resume_noirq(struct tb *tb)
 		tb_dbg(tb, "tunnels restarted, sleeping for 100ms\n");
 		msleep(100);
 	}
+out:
 	tb_switch_enter_redrive(tb->root_switch);
 	 /* Allow tb_handle_hotplug to progress events */
 	tcm->hotplug_active = true;
@@ -3457,3 +3466,28 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 	return tb;
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_probe, "thunderbolt_apple");
+
+/**
+ * tb_reoffer_dp_in() - Offer the host router's idle DP IN adapters again
+ * @tb: Domain using the software connection manager
+ *
+ * A DP IN adapter whose tunnel never completed DPRX (nothing drove it) is
+ * dropped from the DP resources until it reports a plug, which it does not
+ * while its sink stays connected. A host whose DP sources come and go by
+ * themselves calls this when one becomes free; each idle host router DP IN
+ * goes through the hotplug path again, which pairs it with a waiting DP OUT.
+ */
+void tb_reoffer_dp_in(struct tb *tb)
+{
+	struct tb_port *port;
+
+	mutex_lock(&tb->lock);
+	if (tb->root_switch) {
+		tb_switch_for_each_port(tb->root_switch, port) {
+			if (tb_port_is_dpin(port))
+				tb_queue_hotplug(tb, 0, port->port, false);
+		}
+	}
+	mutex_unlock(&tb->lock);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_reoffer_dp_in, "thunderbolt_apple");

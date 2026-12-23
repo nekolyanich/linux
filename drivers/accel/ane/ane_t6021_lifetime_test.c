@@ -1017,7 +1017,52 @@ static void restart_state_machine_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, stage, ANE_T6021_RESTART_BOOT);
 }
 
+/* The view hash runs only for a LIVE program of the same section sizes. */
+static void progtab_sizes_match_test(struct kunit *test)
+{
+	struct ane_t6021_progtab *t;
+	struct ane_t6021_secs *v;
+	struct ane_t6021_prog *p;
+	u8 digest[32] = { 1 };
+	static u8 mem;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	v = kunit_kzalloc(test, sizeof(*v), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_ASSERT_NOT_NULL(test, v);
+	v->mem[0] = &mem;
+	v->size[0] = 0x4000;
+	v->mem[6] = &mem;
+	v->size[6] = 0x100;
+	/* An empty table. */
+	KUNIT_EXPECT_FALSE(test, ane_t6021_progtab_sizes_match(t, v));
+
+	p = ane_t6021_progtab_reserve(t, digest);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	p->sec[0] = &mem;
+	p->sec_size[0] = 0x4000;
+	p->sec[6] = &mem;
+	p->sec_size[6] = 0x100;
+	/* Reserved, not LIVE yet: no program to find. */
+	KUNIT_EXPECT_FALSE(test, ane_t6021_progtab_sizes_match(t, v));
+	ane_t6021_progtab_commit(t, p, 7, 1);
+	KUNIT_EXPECT_TRUE(test, ane_t6021_progtab_sizes_match(t, v));
+
+	/* A size differs. */
+	v->size[6] = 0x104;
+	KUNIT_EXPECT_FALSE(test, ane_t6021_progtab_sizes_match(t, v));
+	v->size[6] = 0x100;
+	/* An extra section, or a missing one. */
+	v->mem[2] = &mem;
+	v->size[2] = 0;
+	KUNIT_EXPECT_FALSE(test, ane_t6021_progtab_sizes_match(t, v));
+	v->mem[2] = NULL;
+	v->mem[6] = NULL;
+	KUNIT_EXPECT_FALSE(test, ane_t6021_progtab_sizes_match(t, v));
+}
+
 static struct kunit_case lifetime_cases[] = {
+	KUNIT_CASE(progtab_sizes_match_test),
 	KUNIT_CASE(mring_classify_test),
 	KUNIT_CASE(legtab_reuse_test),
 	KUNIT_CASE(td_flags_test),

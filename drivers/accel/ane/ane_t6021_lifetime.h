@@ -358,6 +358,34 @@ ane_t6021_progtab_find(struct ane_t6021_progtab *t, const u8 *digest)
 	return NULL;
 }
 
+/*
+ * Whether a LIVE program has sections of exactly these sizes, in the same
+ * slots (a slot without a section in @s matches one without in the
+ * program). Only such a program can have the key of @s, so PROG_LOAD hashes
+ * the caller's buffers to look one up only when this is true: those buffers
+ * are uncached, and a SHA-256 over 449 MB of them took ~1.5 s on an M2 Pro.
+ */
+static inline bool
+ane_t6021_progtab_sizes_match(const struct ane_t6021_progtab *t,
+			      const struct ane_t6021_secs *s)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < t->hi; i++) {
+		const struct ane_t6021_prog *p = &t->progs[i];
+
+		if (p->state != ANE_T6021_PROG_LIVE)
+			continue;
+		for (j = 0; j < ANE_T6021_PROG_SECS; j++)
+			if (!p->sec[j] != !s->mem[j] ||
+			    (s->mem[j] && p->sec_size[j] != s->size[j]))
+				break;
+		if (j == ANE_T6021_PROG_SECS)
+			return true;
+	}
+	return false;
+}
+
 static inline struct ane_t6021_prog *
 ane_t6021_progtab_by_id(struct ane_t6021_progtab *t, u32 prog_id)
 {

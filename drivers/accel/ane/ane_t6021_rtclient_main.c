@@ -1669,7 +1669,7 @@ static int ane_rtclient_load_program(struct ane_rtclient *ane,
 	struct ane_t6021_fd *fd = file->driver_priv;
 	struct ane_t6021_prog *cached, *prog = NULL;
 	struct ane_t6021_secs secs = {};
-	bool sent = false;
+	bool sent = false, view_keyed;
 	int td_flags = 0;
 	u32 key, gen;
 	u8 digest[SHA256_DIGEST_SIZE];
@@ -1706,7 +1706,14 @@ static int ane_rtclient_load_program(struct ane_rtclient *ane,
 			view.cpu[slot] = (u8 *)bo->cpu + sections[i].offset;
 			view.size[slot] = sections[i].size;
 		}
-		if (i == user->section_count)
+		/* Hash the caller's (uncached) buffers only when a program of
+		 * the same section sizes could match; otherwise the key of the
+		 * copies below decides alone.
+		 */
+		view_keyed = i == user->section_count &&
+			     ane_t6021_progtab_sizes_match(&ane_t6021_progtab,
+							   &view);
+		if (view_keyed)
 			ane_t6021_secs_key(&view, digest);
 		mutex_unlock(&ane_t6021_bo_lock);
 		if (i < user->section_count) {
@@ -1714,7 +1721,7 @@ static int ane_rtclient_load_program(struct ane_rtclient *ane,
 			goto out;
 		}
 	}
-	cached = ane_t6021_prog_find(digest);
+	cached = view_keyed ? ane_t6021_prog_find(digest) : NULL;
 	if (cached) {
 		ret = ane_t6021_fdprogs_ref(&ane_t6021_progtab, &fd->progs,
 					    cached);
